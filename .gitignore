@@ -1,0 +1,17 @@
+target/
+logs/
+
+# Never commit service-account keys. Keep them outside the repository entirely.
+*.json.key
+*-sa.json
+service-account*.json
+*-key.json
+telecom-ai-agent-key.json
+credentials/
+
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
