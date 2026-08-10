@@ -57,6 +57,29 @@ public class BigQueryRepository {
         return execute(sql, params);
     }
 
+    /**
+     * Fetches account-status rows (OM vs C360 vs BRIM) for the requested BANs from the separate
+     * account-status table. Same parameterisation and match-mode rules as {@link #fetchByBans}.
+     */
+    public QueryOutcome fetchAccountStatusByBans(List<String> bans) {
+        String column = "`" + config.accountStatusBanColumn() + "`";
+        String predicate = switch (config.banMatchMode()) {
+            case EXACT -> "CAST(" + column + " AS STRING)";
+            case NORMALIZED -> "UPPER(TRIM(CAST(" + column + " AS STRING)))";
+        };
+        String sql = """
+                SELECT *
+                FROM %s
+                WHERE %s IN UNNEST(@bans)"""
+                .formatted(config.qualifiedAccountStatusTable(), predicate);
+
+        Map<String, QueryParameterValue> params = new LinkedHashMap<>();
+        params.put("bans", QueryParameterValue.array(bans.toArray(String[]::new), StandardSQLTypeName.STRING));
+
+        log.debug("Querying {} for {} BAN(s)", config.qualifiedAccountStatusTable(), bans.size());
+        return execute(sql, params);
+    }
+
     /** Cheap round-trip used at boot to prove credentials, project and region all work. */
     public void verifyConnectivity() {
         String sql = "SELECT COUNT(*) AS row_count FROM " + config.qualifiedTable();

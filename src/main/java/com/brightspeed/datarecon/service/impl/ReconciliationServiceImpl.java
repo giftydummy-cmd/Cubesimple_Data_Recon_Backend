@@ -2,6 +2,7 @@ package com.brightspeed.datarecon.service.impl;
 
 import com.brightspeed.datarecon.config.AppConfig;
 import com.brightspeed.datarecon.config.AppConfig.BanMatchMode;
+import com.brightspeed.datarecon.dto.AccountStatusResult;
 import com.brightspeed.datarecon.dto.CheckBansResponse;
 import com.brightspeed.datarecon.exception.ConfigurationException;
 import com.brightspeed.datarecon.exception.ValidationException;
@@ -9,6 +10,7 @@ import com.brightspeed.datarecon.model.QueryOutcome;
 import com.brightspeed.datarecon.model.ReconRecord;
 import com.brightspeed.datarecon.repository.BigQueryRepository;
 import com.brightspeed.datarecon.service.ReconciliationService;
+import com.brightspeed.datarecon.util.AccountStatusEvaluator;
 import com.brightspeed.datarecon.util.BanUtil;
 import com.brightspeed.datarecon.util.VerdictEvaluator;
 import org.slf4j.Logger;
@@ -75,9 +77,14 @@ public class ReconciliationServiceImpl implements ReconciliationService {
             }
         }
 
+        // The status table is queried before computing "missing": a BAN that only exists there
+        // (like an account with a status mismatch but no feature rows) is found, not missing.
+        AccountStatusCheck acctCheck = checkAccountStatus(queryBans);
+
         List<String> missing = new ArrayList<>();
         for (String ban : cleaned) {
-            if (!foundBans.contains(BanUtil.normalize(ban))) {
+            String normalized = BanUtil.normalize(ban);
+            if (!foundBans.contains(normalized) && !acctCheck.foundBans().contains(normalized)) {
                 missing.add(ban);
             }
         }
@@ -99,7 +106,60 @@ public class ReconciliationServiceImpl implements ReconciliationService {
                 outcome.jobId(),
                 outcome.elapsedMs(),
                 outcome.truncated(),
-                buildMessage(discrepancies.size(), healthyCount, missing));
+                buildMessage(discrepancies.size(), healthyCount, missing),
+                acctCheck.result());
+    }
+
+    /** Everything the account-status query taught us: the API section plus which BANs it found. */
+    private record AccountStatusCheck(AccountStatusResult result, Set<String> foundBans) {
+    }
+
+    /**
+     * Second, independent check: does the account's status agree between OM, C360 and BRIM?
+     * A failure here must not take down the primary reconciliation result, so any exception is
+     * reported inside the section rather than propagated.
+     */
+    private AccountStatusCheck checkAccountStatus(List<String> queryBans) {
+        if (config.accountStatusTable().isBlank()) {
+            return new AccountStatusCheck(null, Set.of());
+        }
+        try {
+            QueryOutcome outcome = repository.fetchAccountStatusByBans(queryBans);
+
+            List<Map<String, Object>> mismatched = new ArrayList<>();
+            Set<String> found = new HashSet<>();
+            for (Map<String, Object> row : outcome.rows()) {
+                Object ban = row.get(config.accountStatusBanColumn());
+                found.add(BanUtil.normalize(ban == null ? "" : String.valueOf(ban)));
+                if (AccountStatusEvaluator.isMismatch(
+                        row.get(config.accountStatusOmColumn()),
+                        row.get(config.accountStatusC360Column()),
+                        row.get(config.accountStatusBrimColumn()))) {
+                    mismatched.add(row);
+                }
+            }
+
+            log.info("Account status check: {} of {} row(s) mismatch across OM/C360/BRIM",
+                    mismatched.size(), outcome.rows().size());
+
+            String message = mismatched.isEmpty()
+                    ? "No account status mismatches found."
+                    : mismatched.size() + (mismatched.size() == 1 ? " account has" : " accounts have")
+                            + " an account status mismatch across OM / C360 / BRIM.";
+            return new AccountStatusCheck(new AccountStatusResult(
+                    mismatched.size(),
+                    config.accountStatusBanColumn(),
+                    outcome.columns(),
+                    List.copyOf(mismatched),
+                    message), found);
+
+        } catch (RuntimeException e) {
+            log.error("Account status check failed (primary reconciliation result is unaffected): {}",
+                    e.getMessage(), e);
+            return new AccountStatusCheck(new AccountStatusResult(
+                    0, config.accountStatusBanColumn(), List.of(), List.of(),
+                    "Account status check failed: " + e.getMessage()), Set.of());
+        }
     }
 
     private void validate(List<String> bans) {
@@ -176,7 +236,7 @@ public class ReconciliationServiceImpl implements ReconciliationService {
         }
         sb.append(' ').append(missing.size())
                 .append(missing.size() == 1 ? " BAN was" : " BANs were")
-                .append(" not present in ").append(repository.targetTable()).append(": ");
+                .append(" not found in any reconciliation table: ");
         // Keep the message readable when someone pastes a thousand unknown accounts.
         List<String> shown = missing.size() > 10 ? missing.subList(0, 10) : missing;
         sb.append(String.join(", ", shown));

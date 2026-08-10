@@ -115,6 +115,15 @@ directly from `../Frontend/dist` — open <http://localhost:8787> and everything
 Interactive Swagger documentation is available while the server is running:
 <http://localhost:8787/swagger-ui.html> (OpenAPI JSON at `/v3/api-docs`).
 
+`POST /check-bans` runs two independent checks on the submitted BANs:
+
+1. **Feature reconciliation** (the original check) — rows from `bigquery.table` whose Verdict is
+   not the healthy value, returned in `data`.
+2. **Account status reconciliation** — rows from `bigquery.accountStatusTable` where OM, C360 and
+   BRIM disagree on the account's status (after normalising each system's vocabulary, e.g. BRIM's
+   `Z003-INACVOLNDISCNCT` counts as *inactive*), returned in `accountStatus.data`. Reload that
+   table from a CSV with `tools/AccountStatusTableLoader`.
+
 ### `POST /check-bans`  (alias: `POST /api/check-bans`)
 
 The `/api` alias exists so the Vite dev-server proxy works unchanged.
