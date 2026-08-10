@@ -94,7 +94,7 @@ On success:
 During development you can skip the packaging step:
 
 ```bash
-mvn compile exec:java
+mvn spring-boot:run
 ```
 
 Then start the UI in a second terminal:
@@ -111,6 +111,9 @@ directly from `../Frontend/dist` — open <http://localhost:8787> and everything
 ---
 
 ## 3. API
+
+Interactive Swagger documentation is available while the server is running:
+<http://localhost:8787/swagger-ui.html> (OpenAPI JSON at `/v3/api-docs`).
 
 ### `POST /check-bans`  (alias: `POST /api/check-bans`)
 
@@ -296,7 +299,7 @@ java -Dbigquery.table=other_table -jar target/data-recon-backend.jar
 | `query.timeoutSeconds` | `120` | Job timeout |
 
 Logs go to the console and to `logs/data-recon-backend.log` (14-day rotation), configured in
-`src/main/resources/logback.xml`.
+`src/main/resources/logback-spring.xml`.
 
 ---
 
@@ -309,27 +312,31 @@ Backend/
 ├── README.md
 └── src/main/
     ├── java/com/brightspeed/datarecon/
-    │   ├── Main.java                   entry point, object graph, shutdown hook
+    │   ├── DataReconApplication.java   Spring Boot entry point
     │   ├── config/
     │   │   ├── AppConfig.java          layered config + identifier whitelisting
-    │   │   ├── BigQueryClientFactory.java   service-account auth, client construction
-    │   │   └── HttpServerFactory.java  routes and thread pool
+    │   │   ├── BigQueryClientFactory.java   AppConfig + BigQuery client beans
+    │   │   ├── BigQueryStartupCheck.java    boot-time connectivity probe for /health
+    │   │   ├── WebConfig.java          CORS + serves Frontend/dist with SPA fallback
+    │   │   └── RequestLoggingFilter.java    per-request access log, Cache-Control
     │   ├── controller/
-    │   │   ├── BaseHandler.java        CORS, preflight, method check, error → JSON
     │   │   ├── BanCheckController.java POST /check-bans
-    │   │   ├── HealthController.java   GET /health
-    │   │   └── StaticFileController.java   serves Frontend/dist
+    │   │   └── HealthController.java   GET /health
     │   ├── service/
-    │   │   └── ReconciliationService.java  the Verdict rule; drops healthy rows
+    │   │   ├── ReconciliationService.java   service interface
+    │   │   └── impl/ReconciliationServiceImpl.java  the Verdict rule; drops healthy rows
     │   ├── repository/
     │   │   └── BigQueryRepository.java parameterised query, job execution, error mapping
     │   ├── model/  QueryOutcome, ReconRecord
     │   ├── dto/    CheckBansRequest, CheckBansResponse, ErrorResponse
-    │   ├── util/   JsonUtil, HttpUtil, BanUtil, RowMapper, VerdictEvaluator
-    │   └── exception/  ApiException, ValidationException, ConfigurationException, DataAccessException
+    │   ├── util/   JsonUtil, BanUtil, RowMapper, VerdictEvaluator
+    │   └── exception/  ApiException, ValidationException, ConfigurationException,
+    │                   DataAccessException, GlobalExceptionHandler
     └── resources/
         ├── application.properties      bundled defaults
-        └── logback.xml
+        ├── application-dev.properties  dev profile (verbose logging)
+        ├── application-prod.properties prod profile
+        └── logback-spring.xml
 ```
 
 ---

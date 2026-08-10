@@ -1,7 +1,7 @@
 package com.brightspeed.datarecon.repository;
 
 import com.brightspeed.datarecon.config.AppConfig;
-import com.brightspeed.datarecon.config.AppConfig.BanMatchMode;
+// import com.brightspeed.datarecon.config.AppConfig.BanMatchMode;
 import com.brightspeed.datarecon.exception.DataAccessException;
 import com.brightspeed.datarecon.model.QueryOutcome;
 import com.brightspeed.datarecon.util.RowMapper;
@@ -16,6 +16,7 @@ import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,6 +30,7 @@ import java.util.UUID;
  * <p>The BAN list is always passed as a named ARRAY parameter and expanded with {@code UNNEST},
  * never string-concatenated, so a BAN containing a quote cannot alter the statement.
  */
+@Repository
 public class BigQueryRepository {
 
     private static final Logger log = LoggerFactory.getLogger(BigQueryRepository.class);
