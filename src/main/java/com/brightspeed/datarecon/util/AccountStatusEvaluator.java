@@ -69,6 +69,18 @@ public final class AccountStatusEvaluator {
         return BUCKETS.getOrDefault(cleaned, "UNKNOWN");
     }
 
+    /**
+     * The narrower two-system rule the ServiceNow {@code om_c360_sync} flow acts on: OM is treated
+     * as the source of truth and C360 is brought into line with it, so BRIM is deliberately not
+     * consulted here. An account can therefore be a three-way mismatch (reported by
+     * {@link #isMismatch}) while OM and C360 already agree — that one is not this flow's to fix.
+     *
+     * @return true when OM and C360 resolve to different canonical buckets.
+     */
+    public static boolean isOmC360Mismatch(Object omStatus, Object c360Status) {
+        return !normalize(omStatus).equals(normalize(c360Status));
+    }
+
     /** @return true when OM, C360 and BRIM do not all resolve to the same canonical bucket. */
     public static boolean isMismatch(Object omStatus, Object c360Status, Object brimStatus) {
         Set<String> buckets = new LinkedHashSet<>();

@@ -37,9 +37,13 @@ public class DataReconApplication {
                 ============================================================
                  Data Recon backend is ready
                    POST  http://{}:{}/api/check-bans
+                   POST  http://{}:{}/api/resolve-account-status
                    GET   http://{}:{}/health
+                 ServiceNow OM->C360 sync: {}
                 ============================================================""",
                 config.serverHost(), port,
-                config.serverHost(), port);
+                config.serverHost(), port,
+                config.serverHost(), port,
+                config.serviceNowConfigured() ? config.serviceNowSyncUrl("{ban}") : "DISABLED (not configured)");
     }
 }

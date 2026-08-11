@@ -47,6 +47,10 @@ public class HealthController {
         body.put("banMatchMode", config.banMatchMode().name());
         body.put("verdictColumn", config.verdictColumn());
         body.put("verdictRule", service.verdictRule());
+        // Whether Resolve can do anything is the second-most-asked question after "is it up?".
+        body.put("serviceNow", config.serviceNowConfigured()
+                ? config.serviceNowSyncUrl("{ban}")
+                : "not configured");
         body.put("javaVersion", Runtime.version().toString());
         return body;
     }

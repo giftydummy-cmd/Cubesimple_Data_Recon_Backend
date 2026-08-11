@@ -71,6 +71,15 @@ public final class AppConfig {
     private final String accountStatusC360Column;
     private final String accountStatusBrimColumn;
 
+    // --- ServiceNow OM -> C360 account status sync ---
+    private final boolean serviceNowEnabled;
+    private final String serviceNowBaseUrl;
+    private final String serviceNowSyncPath;
+    private final String serviceNowUsername;
+    private final String serviceNowPassword;
+    private final int serviceNowTimeoutMs;
+    private final boolean serviceNowVerifyBeforeSync;
+
     // --- query execution ---
     private final int maxBans;
     private final int maxRows;
@@ -133,6 +142,14 @@ public final class AppConfig {
         this.accountStatusOmColumn = column("bigquery.accountStatus.omColumn", "OM_Account_Status");
         this.accountStatusC360Column = column("bigquery.accountStatus.c360Column", "C360_Account_Status");
         this.accountStatusBrimColumn = column("bigquery.accountStatus.brimColumn", "BRIM_Account_Status");
+
+        this.serviceNowEnabled = boolVal("servicenow.enabled", true);
+        this.serviceNowBaseUrl = trimTrailingSlash(str("servicenow.baseUrl", ""));
+        this.serviceNowSyncPath = str("servicenow.syncPath", "/api/fobr/data_recon/om_c360_sync/{ban}");
+        this.serviceNowUsername = str("servicenow.username", "");
+        this.serviceNowPassword = str("servicenow.password", "");
+        this.serviceNowTimeoutMs = intVal("servicenow.timeoutSeconds", 60, 1, 600) * 1000;
+        this.serviceNowVerifyBeforeSync = boolVal("servicenow.verifyBeforeSync", true);
 
         this.maxBans = intVal("query.maxBans", 1000, 1, 100_000);
         this.maxRows = intVal("query.maxRows", 10_000, 1, 1_000_000);
@@ -295,7 +312,45 @@ public final class AppConfig {
         return List.copyOf(out);
     }
 
+    /** Keeps {@code servicenow.baseUrl} and {@code servicenow.syncPath} from doubling the slash. */
+    private static String trimTrailingSlash(String value) {
+        String v = value.trim();
+        while (v.endsWith("/")) {
+            v = v.substring(0, v.length() - 1);
+        }
+        return v;
+    }
+
+    /**
+     * The ServiceNow leg is optional: a deployment with no instance configured still runs, and the
+     * resolve endpoint answers with a clear 503 instead of failing at boot. But a
+     * <em>half</em>-configured instance is always a mistake, so that fails loudly here.
+     */
+    private void validateServiceNow() {
+        if (!serviceNowEnabled || serviceNowBaseUrl.isBlank()) {
+            return;
+        }
+        if (!serviceNowBaseUrl.startsWith("http://") && !serviceNowBaseUrl.startsWith("https://")) {
+            throw new ConfigurationException("servicenow.baseUrl must start with http:// or https:// but was '"
+                    + serviceNowBaseUrl + "'.");
+        }
+        if (!serviceNowSyncPath.startsWith("/")) {
+            throw new ConfigurationException("servicenow.syncPath must start with '/' but was '"
+                    + serviceNowSyncPath + "'.");
+        }
+        if (!serviceNowSyncPath.contains("{ban}")) {
+            throw new ConfigurationException("servicenow.syncPath must contain the {ban} placeholder so the "
+                    + "account number can be substituted, but was '" + serviceNowSyncPath + "'.");
+        }
+        if (serviceNowUsername.isBlank() || serviceNowPassword.isBlank()) {
+            throw new ConfigurationException("servicenow.baseUrl is set but servicenow.username / "
+                    + "servicenow.password are not. Set both, or clear servicenow.baseUrl to disable the "
+                    + "ServiceNow sync.");
+        }
+    }
+
     private void validateIdentifiers() {
+        validateServiceNow();
         checkIdentifier("bigquery.projectId", projectId);
         checkIdentifier("bigquery.dataset", dataset);
         checkIdentifier("bigquery.table", table);
@@ -348,6 +403,29 @@ public final class AppConfig {
     public String accountStatusC360Column() { return accountStatusC360Column; }
     public String accountStatusBrimColumn() { return accountStatusBrimColumn; }
 
+    /** ServiceNow instance root, e.g. {@code https://brightspeedtsmnonprod1.service-now.com}. */
+    public String serviceNowBaseUrl() { return serviceNowBaseUrl; }
+    /** Scripted REST path with a {@code {ban}} placeholder for the account number. */
+    public String serviceNowSyncPath() { return serviceNowSyncPath; }
+    public String serviceNowUsername() { return serviceNowUsername; }
+    public String serviceNowPassword() { return serviceNowPassword; }
+    public int serviceNowTimeoutMs() { return serviceNowTimeoutMs; }
+    /** When true, the OM/C360 mismatch is re-read from BigQuery before the flow is triggered. */
+    public boolean serviceNowVerifyBeforeSync() { return serviceNowVerifyBeforeSync; }
+
+    /** True only when the sync can actually be attempted: enabled, with an instance and credentials. */
+    public boolean serviceNowConfigured() {
+        return serviceNowEnabled
+                && !serviceNowBaseUrl.isBlank()
+                && !serviceNowUsername.isBlank()
+                && !serviceNowPassword.isBlank();
+    }
+
+    /** The full sync URL for one account. Never logged with credentials attached. */
+    public String serviceNowSyncUrl(String ban) {
+        return serviceNowBaseUrl + serviceNowSyncPath.replace("{ban}", ban);
+    }
+
     public int maxBans() { return maxBans; }
     public int maxRows() { return maxRows; }
     public long queryTimeoutMs() { return queryTimeoutMs; }
@@ -373,6 +451,7 @@ public final class AppConfig {
                 ban column    : %s (%s, match=%s)
                 verdict column: %s (healthy='%s', format=%s, nullIsHealthy=%s)
                 status table  : %s (%s vs %s vs %s)
+                servicenow    : %s
                 limits        : maxBans=%d maxRows=%d timeout=%ds
                 static dir    : %s"""
                 .formatted(serverHost, serverPort,
@@ -383,6 +462,11 @@ public final class AppConfig {
                         verdictColumn, healthyVerdict, verdictFormat, nullVerdictIsHealthy,
                         accountStatusTable.isBlank() ? "<disabled>" : accountStatusTable,
                         accountStatusOmColumn, accountStatusC360Column, accountStatusBrimColumn,
+                        // The password is never rendered; the username is, because "wrong account"
+                        // is the most common cause of a 401 from the instance.
+                        serviceNowConfigured()
+                                ? serviceNowSyncUrl("{ban}") + " as " + serviceNowUsername
+                                : "<disabled>",
                         maxBans, maxRows, queryTimeoutMs / 1000,
                         staticDir);
     }

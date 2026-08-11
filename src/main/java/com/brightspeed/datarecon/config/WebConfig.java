@@ -42,11 +42,17 @@ public class WebConfig implements WebMvcConfigurer {
                 .maxAge(600);
     }
 
-    /** The resource handler never sees the bare "/" path, so forward it to index.html explicitly. */
+    /**
+     * The resource handler never sees the bare "/" path, so map it explicitly: to the frontend's
+     * index.html when a build exists, otherwise to Swagger UI — in API-only mode the API explorer
+     * is a more useful landing page than a 404.
+     */
     @Override
     public void addViewControllers(ViewControllerRegistry registry) {
         if (Files.isDirectory(Path.of(config.staticDir()).toAbsolutePath().normalize())) {
             registry.addViewController("/").setViewName("forward:/index.html");
+        } else {
+            registry.addRedirectViewController("/", "/swagger-ui.html");
         }
     }
 
