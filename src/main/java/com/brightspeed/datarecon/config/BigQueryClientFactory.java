@@ -8,6 +8,8 @@ import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.http.HttpTransportOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,23 +18,34 @@ import java.nio.file.Path;
 import java.util.List;
 
 /**
- * Builds the single {@link BigQuery} client the application uses.
+ * Builds the {@link AppConfig} and the single {@link BigQuery} client the application uses, as
+ * Spring beans. The construction logic is unchanged from the pre-Spring version.
  *
  * <p>Authentication is via a service-account JSON key file. The path comes from
  * {@code bigquery.credentialsPath}, falling back to the standard
  * {@code GOOGLE_APPLICATION_CREDENTIALS} environment variable.
  */
-public final class BigQueryClientFactory {
+@Configuration
+public class BigQueryClientFactory {
 
     private static final Logger log = LoggerFactory.getLogger(BigQueryClientFactory.class);
 
     /** Minimum scope needed to run jobs and read table data. */
     private static final List<String> SCOPES = List.of("https://www.googleapis.com/auth/bigquery");
 
-    private BigQueryClientFactory() {
+    /**
+     * The application's own configuration, with its original resolution precedence
+     * (-D system property &gt; environment variable &gt; external file &gt; classpath defaults).
+     */
+    @Bean
+    public AppConfig appConfig() {
+        AppConfig config = AppConfig.load();
+        log.info("Data Recon backend starting\n{}", config.describe());
+        return config;
     }
 
-    public static BigQuery create(AppConfig config) {
+    @Bean
+    public BigQuery bigQuery(AppConfig config) {
         GoogleCredentials credentials = loadCredentials(config.credentialsPath());
 
         HttpTransportOptions transport = HttpTransportOptions.newBuilder()

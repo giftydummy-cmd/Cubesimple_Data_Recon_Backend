@@ -20,6 +20,8 @@ import java.util.Map;
  *                           holds more than one row per BAN)
  * @param missingBans        requested BANs with no matching row at all
  * @param message            human-readable summary; "No discrepancies found." when data is empty
+ * @param accountStatus      OM vs C360 vs BRIM account-status mismatches for the same BANs;
+ *                           null when the account-status check is disabled
  */
 public record CheckBansResponse(
         int totalScanned,
@@ -35,5 +37,6 @@ public record CheckBansResponse(
         String jobId,
         long elapsedMs,
         boolean truncated,
-        String message) {
+        String message,
+        AccountStatusResult accountStatus) {
 }

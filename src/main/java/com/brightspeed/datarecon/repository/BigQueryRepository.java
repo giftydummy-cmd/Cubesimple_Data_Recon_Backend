@@ -1,7 +1,7 @@
 package com.brightspeed.datarecon.repository;
 
 import com.brightspeed.datarecon.config.AppConfig;
-import com.brightspeed.datarecon.config.AppConfig.BanMatchMode;
+// import com.brightspeed.datarecon.config.AppConfig.BanMatchMode;
 import com.brightspeed.datarecon.exception.DataAccessException;
 import com.brightspeed.datarecon.model.QueryOutcome;
 import com.brightspeed.datarecon.util.RowMapper;
@@ -16,6 +16,7 @@ import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,6 +30,7 @@ import java.util.UUID;
  * <p>The BAN list is always passed as a named ARRAY parameter and expanded with {@code UNNEST},
  * never string-concatenated, so a BAN containing a quote cannot alter the statement.
  */
+@Repository
 public class BigQueryRepository {
 
     private static final Logger log = LoggerFactory.getLogger(BigQueryRepository.class);
@@ -52,6 +54,29 @@ public class BigQueryRepository {
         params.put("bans", QueryParameterValue.array(bans.toArray(String[]::new), StandardSQLTypeName.STRING));
 
         log.debug("Querying {} for {} BAN(s)", config.qualifiedTable(), bans.size());
+        return execute(sql, params);
+    }
+
+    /**
+     * Fetches account-status rows (OM vs C360 vs BRIM) for the requested BANs from the separate
+     * account-status table. Same parameterisation and match-mode rules as {@link #fetchByBans}.
+     */
+    public QueryOutcome fetchAccountStatusByBans(List<String> bans) {
+        String column = "`" + config.accountStatusBanColumn() + "`";
+        String predicate = switch (config.banMatchMode()) {
+            case EXACT -> "CAST(" + column + " AS STRING)";
+            case NORMALIZED -> "UPPER(TRIM(CAST(" + column + " AS STRING)))";
+        };
+        String sql = """
+                SELECT *
+                FROM %s
+                WHERE %s IN UNNEST(@bans)"""
+                .formatted(config.qualifiedAccountStatusTable(), predicate);
+
+        Map<String, QueryParameterValue> params = new LinkedHashMap<>();
+        params.put("bans", QueryParameterValue.array(bans.toArray(String[]::new), StandardSQLTypeName.STRING));
+
+        log.debug("Querying {} for {} BAN(s)", config.qualifiedAccountStatusTable(), bans.size());
         return execute(sql, params);
     }
 

@@ -64,6 +64,13 @@ public final class AppConfig {
     private final VerdictFormat verdictFormat;
     private final boolean nullVerdictIsHealthy;
 
+    // --- account status recon (OM vs C360 vs BRIM) ---
+    private final String accountStatusTable;
+    private final String accountStatusBanColumn;
+    private final String accountStatusOmColumn;
+    private final String accountStatusC360Column;
+    private final String accountStatusBrimColumn;
+
     // --- query execution ---
     private final int maxBans;
     private final int maxRows;
@@ -120,6 +127,12 @@ public final class AppConfig {
         this.healthyVerdict = str("bigquery.healthyVerdict", "100%");
         this.verdictFormat = enumVal("bigquery.verdictFormat", VerdictFormat.class, VerdictFormat.AUTO);
         this.nullVerdictIsHealthy = boolVal("bigquery.nullVerdictIsHealthy", false);
+
+        this.accountStatusTable = str("bigquery.accountStatusTable", "account_status");
+        this.accountStatusBanColumn = column("bigquery.accountStatus.banColumn", "Billing_Account_Number");
+        this.accountStatusOmColumn = column("bigquery.accountStatus.omColumn", "OM_Account_Status");
+        this.accountStatusC360Column = column("bigquery.accountStatus.c360Column", "C360_Account_Status");
+        this.accountStatusBrimColumn = column("bigquery.accountStatus.brimColumn", "BRIM_Account_Status");
 
         this.maxBans = intVal("query.maxBans", 1000, 1, 100_000);
         this.maxRows = intVal("query.maxRows", 10_000, 1, 1_000_000);
@@ -223,6 +236,17 @@ public final class AppConfig {
         return v;
     }
 
+    /** Like {@link #requiredColumn} but with a default, for settings that ship a working value. */
+    private String column(String key, String fallback) {
+        String v = str(key, fallback);
+        if (!SAFE_COLUMN.matcher(v).matches()) {
+            throw new ConfigurationException(
+                    "Setting '" + key + "' must be a plain BigQuery column name matching [A-Za-z_][A-Za-z0-9_]* "
+                            + "but was '" + v + "'.");
+        }
+        return v;
+    }
+
     private int intVal(String key, int fallback, int min, int max) {
         String v = raw(key);
         if (v == null) {
@@ -275,6 +299,9 @@ public final class AppConfig {
         checkIdentifier("bigquery.projectId", projectId);
         checkIdentifier("bigquery.dataset", dataset);
         checkIdentifier("bigquery.table", table);
+        if (!accountStatusTable.isBlank()) {
+            checkIdentifier("bigquery.accountStatusTable", accountStatusTable);
+        }
         if (!SAFE_IDENTIFIER.matcher(location).matches()) {
             throw new ConfigurationException("bigquery.location '" + location + "' is not a valid region name.");
         }
@@ -314,6 +341,13 @@ public final class AppConfig {
     public VerdictFormat verdictFormat() { return verdictFormat; }
     public boolean nullVerdictIsHealthy() { return nullVerdictIsHealthy; }
 
+    /** Table for the OM vs C360 vs BRIM account-status check; blank disables that check. */
+    public String accountStatusTable() { return accountStatusTable; }
+    public String accountStatusBanColumn() { return accountStatusBanColumn; }
+    public String accountStatusOmColumn() { return accountStatusOmColumn; }
+    public String accountStatusC360Column() { return accountStatusC360Column; }
+    public String accountStatusBrimColumn() { return accountStatusBrimColumn; }
+
     public int maxBans() { return maxBans; }
     public int maxRows() { return maxRows; }
     public long queryTimeoutMs() { return queryTimeoutMs; }
@@ -322,6 +356,11 @@ public final class AppConfig {
     /** Fully-qualified, back-tick quoted table reference for use inside SQL. */
     public String qualifiedTable() {
         return "`" + projectId + "." + dataset + "." + table + "`";
+    }
+
+    /** Fully-qualified, back-tick quoted account-status table reference for use inside SQL. */
+    public String qualifiedAccountStatusTable() {
+        return "`" + projectId + "." + dataset + "." + accountStatusTable + "`";
     }
 
     /** One-line summary written to the log at boot. Never includes credentials. */
@@ -333,6 +372,7 @@ public final class AppConfig {
                 credentials   : %s
                 ban column    : %s (%s, match=%s)
                 verdict column: %s (healthy='%s', format=%s, nullIsHealthy=%s)
+                status table  : %s (%s vs %s vs %s)
                 limits        : maxBans=%d maxRows=%d timeout=%ds
                 static dir    : %s"""
                 .formatted(serverHost, serverPort,
@@ -341,6 +381,8 @@ public final class AppConfig {
                         credentialsPath.isBlank() ? "<none configured>" : credentialsPath,
                         banColumn, banColumnType, banMatchMode,
                         verdictColumn, healthyVerdict, verdictFormat, nullVerdictIsHealthy,
+                        accountStatusTable.isBlank() ? "<disabled>" : accountStatusTable,
+                        accountStatusOmColumn, accountStatusC360Column, accountStatusBrimColumn,
                         maxBans, maxRows, queryTimeoutMs / 1000,
                         staticDir);
     }
