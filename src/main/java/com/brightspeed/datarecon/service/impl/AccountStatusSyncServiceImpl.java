@@ -97,7 +97,7 @@ public class AccountStatusSyncServiceImpl implements AccountStatusSyncService {
         String om = null;
         String c360 = null;
 
-        if (config.serviceNowVerifyBeforeSync() && !config.accountStatusTable().isBlank()) {
+        if (config.serviceNowVerifyBeforeSync() && config.accountStatusCheckEnabled()) {
             if (row == null) {
                 return BanSyncResult.notInStatusTable(ban);
             }
@@ -142,10 +142,10 @@ public class AccountStatusSyncServiceImpl implements AccountStatusSyncService {
      * configured — {@link #syncOne} then skips the check and triggers directly.
      */
     private Map<String, Map<String, Object>> loadCurrentStatus(List<String> cleaned) {
-        if (!config.serviceNowVerifyBeforeSync() || config.accountStatusTable().isBlank()) {
+        if (!config.serviceNowVerifyBeforeSync() || !config.accountStatusCheckEnabled()) {
             log.warn("Triggering the ServiceNow sync without re-checking OM/C360 "
-                    + "(servicenow.verifyBeforeSync={}, accountStatusTable='{}')",
-                    config.serviceNowVerifyBeforeSync(), config.accountStatusTable());
+                    + "(servicenow.verifyBeforeSync={}, account status check enabled={})",
+                    config.serviceNowVerifyBeforeSync(), config.accountStatusCheckEnabled());
             return Map.of();
         }
 

@@ -120,9 +120,12 @@ public final class AppConfig {
         this.corsAllowedOrigins = list("cors.allowedOrigins", "*");
         this.staticDir = str("static.dir", "../Frontend/dist");
 
+        // The reconciliation runs live queries against the warehouse, so only the *billing* project
+        // is required — that is where the jobs run and what they are charged to. dataset/table are
+        // no longer read from; they are kept because the CSV loader tool still writes to them.
         this.projectId = required("bigquery.projectId");
-        this.dataset = required("bigquery.dataset");
-        this.table = required("bigquery.table");
+        this.dataset = str("bigquery.dataset", "");
+        this.table = str("bigquery.table", "");
         this.location = str("bigquery.location", "US");
         this.credentialsPath = str("bigquery.credentialsPath",
                 System.getenv("GOOGLE_APPLICATION_CREDENTIALS") == null
@@ -352,8 +355,12 @@ public final class AppConfig {
     private void validateIdentifiers() {
         validateServiceNow();
         checkIdentifier("bigquery.projectId", projectId);
-        checkIdentifier("bigquery.dataset", dataset);
-        checkIdentifier("bigquery.table", table);
+        if (!dataset.isBlank()) {
+            checkIdentifier("bigquery.dataset", dataset);
+        }
+        if (!table.isBlank()) {
+            checkIdentifier("bigquery.table", table);
+        }
         if (!accountStatusTable.isBlank()) {
             checkIdentifier("bigquery.accountStatusTable", accountStatusTable);
         }
@@ -396,8 +403,15 @@ public final class AppConfig {
     public VerdictFormat verdictFormat() { return verdictFormat; }
     public boolean nullVerdictIsHealthy() { return nullVerdictIsHealthy; }
 
-    /** Table for the OM vs C360 vs BRIM account-status check; blank disables that check. */
+    /**
+     * Retained switch for the OM vs C360 vs BRIM account-status check; blank disables it. The
+     * check now runs {@code sql/account_status_recon.sql} rather than reading this table, but the
+     * setting is still how a deployment turns the second check off.
+     */
     public String accountStatusTable() { return accountStatusTable; }
+
+    /** True when the second, account-status check should run alongside the product/feature one. */
+    public boolean accountStatusCheckEnabled() { return !accountStatusTable.isBlank(); }
     public String accountStatusBanColumn() { return accountStatusBanColumn; }
     public String accountStatusOmColumn() { return accountStatusOmColumn; }
     public String accountStatusC360Column() { return accountStatusC360Column; }
@@ -445,22 +459,23 @@ public final class AppConfig {
     public String describe() {
         return """
                 server        : http://%s:%d
-                table         : %s
+                source        : live queries — sql/product_feature_recon.sql, sql/account_status_recon.sql
+                billing project: %s
                 location      : %s
                 credentials   : %s
                 ban column    : %s (%s, match=%s)
                 verdict column: %s (healthy='%s', format=%s, nullIsHealthy=%s)
-                status table  : %s (%s vs %s vs %s)
+                status check  : %s (%s vs %s vs %s)
                 servicenow    : %s
                 limits        : maxBans=%d maxRows=%d timeout=%ds
                 static dir    : %s"""
                 .formatted(serverHost, serverPort,
-                        projectId + "." + dataset + "." + table,
+                        projectId,
                         location,
                         credentialsPath.isBlank() ? "<none configured>" : credentialsPath,
                         banColumn, banColumnType, banMatchMode,
                         verdictColumn, healthyVerdict, verdictFormat, nullVerdictIsHealthy,
-                        accountStatusTable.isBlank() ? "<disabled>" : accountStatusTable,
+                        accountStatusCheckEnabled() ? "enabled" : "<disabled>",
                         accountStatusOmColumn, accountStatusC360Column, accountStatusBrimColumn,
                         // The password is never rendered; the username is, because "wrong account"
                         // is the most common cause of a 401 from the instance.

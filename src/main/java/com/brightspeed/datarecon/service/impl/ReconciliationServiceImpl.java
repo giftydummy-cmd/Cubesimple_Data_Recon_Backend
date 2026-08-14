@@ -120,7 +120,7 @@ public class ReconciliationServiceImpl implements ReconciliationService {
      * reported inside the section rather than propagated.
      */
     private AccountStatusCheck checkAccountStatus(List<String> queryBans) {
-        if (config.accountStatusTable().isBlank()) {
+        if (!config.accountStatusCheckEnabled()) {
             return new AccountStatusCheck(null, Set.of());
         }
         try {
@@ -178,18 +178,19 @@ public class ReconciliationServiceImpl implements ReconciliationService {
     }
 
     /**
-     * Fails loudly, and usefully, when the configured column names do not exist in the table. The
-     * actual column list is included because that is the one thing an operator needs to fix it.
+     * Fails loudly, and usefully, when the configured column names are not among the query's output
+     * columns. The actual column list is included because that is the one thing an operator needs
+     * to fix it — either the setting or the query's SELECT list has drifted.
      */
     private void assertColumnsPresent(List<String> columns) {
         if (!columns.contains(config.banColumn())) {
             throw new ConfigurationException("Column '" + config.banColumn()
-                    + "' (bigquery.banColumn) is not in " + repository.targetTable()
+                    + "' (bigquery.banColumn) is not returned by " + repository.source()
                     + ". Available columns: " + String.join(", ", columns));
         }
         if (!columns.contains(config.verdictColumn())) {
             throw new ConfigurationException("Column '" + config.verdictColumn()
-                    + "' (bigquery.verdictColumn) is not in " + repository.targetTable()
+                    + "' (bigquery.verdictColumn) is not returned by " + repository.source()
                     + ". Available columns: " + String.join(", ", columns));
         }
     }

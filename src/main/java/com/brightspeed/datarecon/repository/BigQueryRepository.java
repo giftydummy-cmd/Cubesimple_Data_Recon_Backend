@@ -9,7 +9,10 @@ import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryError;
 import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.FieldValueList;
+import com.google.cloud.bigquery.Job;
 import com.google.cloud.bigquery.JobId;
+import com.google.cloud.bigquery.JobInfo;
+import com.google.cloud.bigquery.JobStatistics;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.QueryParameterValue;
 import com.google.cloud.bigquery.StandardSQLTypeName;
@@ -21,11 +24,17 @@ import org.springframework.stereotype.Repository;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
 /**
  * All BigQuery access lives here. Nothing above this layer knows about jobs, schemas or SQL.
+ *
+ * <p>Both checks run the reconciliation logic live against the OM / BRIM / C360 source tables in
+ * the warehouse. Nothing is read from a pre-materialised {@code recon.*} table any more; the two
+ * queries in {@code src/main/resources/sql/} produce the same column names, in the same order, that
+ * those tables held, so the layers above are unchanged.
  *
  * <p>The BAN list is always passed as a named ARRAY parameter and expanded with {@code UNNEST},
  * never string-concatenated, so a BAN containing a quote cannot alter the statement.
@@ -35,81 +44,93 @@ public class BigQueryRepository {
 
     private static final Logger log = LoggerFactory.getLogger(BigQueryRepository.class);
 
+    static final String RECON_SQL = "/sql/product_feature_recon.sql";
+    static final String ACCOUNT_STATUS_SQL = "/sql/account_status_recon.sql";
+
+    /**
+     * Every source table the two queries read, for the "you need access to these" message. Access
+     * is granted per dataset in practice, but an operator opening a ticket needs the table list.
+     */
+    private static final List<String> SOURCE_TABLES = List.of(
+            "da-prod-dwh-dw01.DP_BASE_SNOW_V.CUSTOMER_ACCOUNT_V",
+            "da-prod-dwh-dw01.DP_BASE_SNOW_V.CMN_LOCATION_V",
+            "da-prod-dwh-dw01.DP_BASE_SNOW_V.SN_PRD_INVT_PRODUCT_INVENTORY_V",
+            "da-prod-dwh-dw01.DP_BASE_SNOW_V.SN_PRD_INVT_PRODUCT_CHARACTERISTICS_V",
+            "da-prod-dwh-dw01.DP_BASE_SNOW_V.SN_PRD_PM_PRODUCT_OFFERING_V",
+            "da-prod-dwh-dw01.DP_BASE_SNOW_V.SN_PRD_PM_CHARACTERISTIC_V",
+            "da-prod-dwh-dw01.DP_BASE_SNOW_CM_V.CMN_LOCATION_V",
+            "da-prod-dwh-dw01.DP_BASE_C360_V.CUSTOMER360_V",
+            "da-prod-rpt-finance.AV_BRSPD_DS_RAR.BRIM_PROD_SUBSCRIPTIONS",
+            "da-prod-rpt-finance.AV_BRSPD_DS_RAR.BUSINESS_SEGMENT_V",
+            "da-prod-rpt-finance.BRSPD_DS_RAR.DFKK_VT_I",
+            "da-prod-rpt-finance.BRSPD_DS_RAR.DFKKINVDOC_I");
+
     private final BigQuery bigQuery;
     private final AppConfig config;
+
+    /** Both queries are read and bound once: a broken file must fail at boot, not on first click. */
+    private final String reconSql;
+    private final String accountStatusSql;
 
     public BigQueryRepository(BigQuery bigQuery, AppConfig config) {
         this.bigQuery = bigQuery;
         this.config = config;
+        this.reconSql = SqlTemplate.load(RECON_SQL, config.banMatchMode());
+        this.accountStatusSql = SqlTemplate.load(ACCOUNT_STATUS_SQL, config.banMatchMode());
     }
 
     /**
-     * Fetches every row whose BAN column matches one of {@code bans}.
+     * Runs the product / feature reconciliation for {@code bans}: OM (ServiceNow C360) against
+     * BRIM, one row per feature code, carrying the {@code Verdict} the service classifies on.
      *
      * @param bans already trimmed, de-duplicated and (when match mode is NORMALIZED) upper-cased
      */
     public QueryOutcome fetchByBans(List<String> bans) {
-        String sql = buildSelectByBans();
-        Map<String, QueryParameterValue> params = new LinkedHashMap<>();
-        params.put("bans", QueryParameterValue.array(bans.toArray(String[]::new), StandardSQLTypeName.STRING));
-
-        log.debug("Querying {} for {} BAN(s)", config.qualifiedTable(), bans.size());
-        return execute(sql, params);
+        log.debug("Running {} for {} BAN(s)", RECON_SQL, bans.size());
+        return execute(reconSql, banParameters(bans));
     }
 
     /**
-     * Fetches account-status rows (OM vs C360 vs BRIM) for the requested BANs from the separate
-     * account-status table. Same parameterisation and match-mode rules as {@link #fetchByBans}.
+     * Runs the account-status reconciliation (OM vs C360 vs BRIM) for the requested BANs. Same
+     * parameterisation and match-mode rules as {@link #fetchByBans}.
      */
     public QueryOutcome fetchAccountStatusByBans(List<String> bans) {
-        String column = "`" + config.accountStatusBanColumn() + "`";
-        String predicate = switch (config.banMatchMode()) {
-            case EXACT -> "CAST(" + column + " AS STRING)";
-            case NORMALIZED -> "UPPER(TRIM(CAST(" + column + " AS STRING)))";
-        };
-        String sql = """
-                SELECT *
-                FROM %s
-                WHERE %s IN UNNEST(@bans)"""
-                .formatted(config.qualifiedAccountStatusTable(), predicate);
-
-        Map<String, QueryParameterValue> params = new LinkedHashMap<>();
-        params.put("bans", QueryParameterValue.array(bans.toArray(String[]::new), StandardSQLTypeName.STRING));
-
-        log.debug("Querying {} for {} BAN(s)", config.qualifiedAccountStatusTable(), bans.size());
-        return execute(sql, params);
+        log.debug("Running {} for {} BAN(s)", ACCOUNT_STATUS_SQL, bans.size());
+        return execute(accountStatusSql, banParameters(bans));
     }
 
-    /** Cheap round-trip used at boot to prove credentials, project and region all work. */
-    public void verifyConnectivity() {
-        String sql = "SELECT COUNT(*) AS row_count FROM " + config.qualifiedTable();
-        QueryOutcome outcome = execute(sql, Map.of());
-        Object count = outcome.rows().isEmpty() ? "?" : outcome.rows().get(0).get("row_count");
-        log.info("Connectivity check passed: {} holds {} row(s)", config.qualifiedTable(), count);
+    private static Map<String, QueryParameterValue> banParameters(List<String> bans) {
+        Map<String, QueryParameterValue> params = new LinkedHashMap<>();
+        params.put("bans", QueryParameterValue.array(bans.toArray(String[]::new), StandardSQLTypeName.STRING));
+        return params;
     }
 
     /**
-     * Builds the reconciliation SELECT.
-     *
-     * <p>Identifiers come from configuration that was whitelisted against
-     * {@code [A-Za-z_][A-Za-z0-9_]*} at startup, so back-tick quoting here is safe.
+     * Boot-time probe. Both queries are dry-run, which validates the SQL and checks the caller can
+     * actually read every source table without scanning a byte — so a missing grant is reported at
+     * startup and on {@code /health}, rather than on an operator's first search.
      */
-    String buildSelectByBans() {
-        String column = "`" + config.banColumn() + "`";
-        String predicate = switch (config.banMatchMode()) {
-            // Compared as stored: keeps partition and cluster pruning intact on large tables.
-            case EXACT -> "STRING".equals(config.banColumnType())
-                    ? column
-                    : "CAST(" + column + " AS STRING)";
-            // Survives case and whitespace drift between the pasted list and the warehouse.
-            case NORMALIZED -> "UPPER(TRIM(CAST(" + column + " AS STRING)))";
-        };
+    public void verifyConnectivity() {
+        dryRun(RECON_SQL, reconSql);
+        dryRun(ACCOUNT_STATUS_SQL, accountStatusSql);
+    }
 
-        return """
-                SELECT *
-                FROM %s
-                WHERE %s IN UNNEST(@bans)"""
-                .formatted(config.qualifiedTable(), predicate);
+    private void dryRun(String name, String sql) {
+        QueryJobConfiguration configuration = QueryJobConfiguration.newBuilder(sql)
+                .setUseLegacySql(false)
+                .setDryRun(true)
+                .setUseQueryCache(false)
+                .addNamedParameter("bans",
+                        QueryParameterValue.array(new String[] {"0"}, StandardSQLTypeName.STRING))
+                .build();
+        try {
+            Job job = bigQuery.create(JobInfo.of(configuration));
+            JobStatistics.QueryStatistics stats = job.getStatistics();
+            log.info("Connectivity check passed for {} (~{} MB would be scanned per run)",
+                    name, stats.getTotalBytesProcessed() == null ? "?" : stats.getTotalBytesProcessed() / 1_048_576L);
+        } catch (BigQueryException e) {
+            throw new DataAccessException(describe(e), e);
+        }
     }
 
     private QueryOutcome execute(String sql, Map<String, QueryParameterValue> namedParameters) {
@@ -166,13 +187,20 @@ public class BigQueryRepository {
         String reason = error == null ? null : error.getReason();
         String message = error == null ? e.getMessage() : error.getMessage();
 
+        // "You are not allowed to read the warehouse" is the one failure an end user, not just an
+        // operator, has to understand — the console shows this sentence verbatim. It leads.
+        if ("accessDenied".equals(reason) || looksLikeAccessDenied(message)) {
+            return "Need access to the BigQuery. " + needAccessDetail() + " BigQuery said: " + message;
+        }
+
         String hint = switch (reason == null ? "" : reason) {
-            case "notFound" -> " Check bigquery.projectId / dataset / table, and that bigquery.location ('"
-                    + config.location() + "') matches the dataset's region.";
-            case "accessDenied" -> " The service account needs roles/bigquery.dataViewer on the dataset "
-                    + "and roles/bigquery.jobUser on the project.";
-            case "invalidQuery" -> " Check bigquery.banColumn ('" + config.banColumn()
-                    + "') — it must exist in " + config.qualifiedTable() + ".";
+            case "notFound" -> " A source table was not found — that is also what BigQuery returns when the "
+                    + "caller may not see it. " + needAccessDetail()
+                    + " Also check that bigquery.location ('" + config.location()
+                    + "') matches the source datasets' region.";
+            case "invalidQuery" -> " The reconciliation SQL was rejected. Check "
+                    + "src/main/resources" + RECON_SQL + " and src/main/resources" + ACCOUNT_STATUS_SQL
+                    + " against the current warehouse schema.";
             case "rateLimitExceeded", "quotaExceeded" -> " BigQuery is rate-limiting this project; retry shortly.";
             default -> "";
         };
@@ -180,8 +208,34 @@ public class BigQueryRepository {
         return "BigQuery rejected the query" + (reason == null ? "" : " (" + reason + ")") + ": " + message + hint;
     }
 
-    /** Exposed for the health endpoint. */
-    public String targetTable() {
-        return config.projectId() + "." + config.dataset() + "." + config.table();
+    /**
+     * A denied grant does not always arrive as a structured {@code accessDenied} reason — a dry run
+     * of a query over an unreadable table reports it in the message instead.
+     */
+    private static boolean looksLikeAccessDenied(String message) {
+        if (message == null) {
+            return false;
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        return lower.contains("access denied") || lower.contains("permission denied")
+                || lower.contains("permission bigquery.");
+    }
+
+    private String needAccessDetail() {
+        return "The service account used by this backend cannot read the OM / BRIM / C360 source "
+                + "tables that the reconciliation queries. Grant it roles/bigquery.dataViewer on "
+                + "da-prod-dwh-dw01 (DP_BASE_SNOW_V, DP_BASE_SNOW_CM_V, DP_BASE_C360_V) and "
+                + "da-prod-rpt-finance (AV_BRSPD_DS_RAR, BRSPD_DS_RAR), plus roles/bigquery.jobUser "
+                + "on " + config.projectId() + ".";
+    }
+
+    /** Every source table the reconciliation reads. Exposed for the health endpoint and diagnostics. */
+    public static List<String> sourceTables() {
+        return SOURCE_TABLES;
+    }
+
+    /** What the rows came from, for messages that used to name the table. */
+    public String source() {
+        return "the reconciliation query (src/main/resources" + RECON_SQL + ")";
     }
 }

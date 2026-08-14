@@ -9,66 +9,82 @@ Frontend (React / Vite)
         │  POST /api/check-bans  {"bans":[...]}
         ▼
 Java backend  ──►  Google BigQuery Java SDK  ──►  BigQuery
+        │                                          │
+        │                                          ├─ sql/product_feature_recon.sql
+        │                                          └─ sql/account_status_recon.sql
         │
         └─ rows where Verdict = 100%  →  counted, then discarded (never serialised)
            rows where Verdict ≠ 100%  →  returned as `data`
 ```
 
+Both checks run their reconciliation **live** against the OM / BRIM / C360 source tables in the
+warehouse. Nothing is read from a pre-built `recon.*` table; the two queries under
+[`src/main/resources/sql/`](src/main/resources/sql/) produce exactly the column names, in the same
+order, that `recon.Prod_id_feat_mismatch` and `recon.account_status` used to hold, so the API
+response is unchanged.
+
 ---
 
 ## 1. What you must supply
 
-Five values, all in [`application.properties`](application.properties) in this folder.
+Three values, all in [`application.properties`](application.properties) in this folder.
 
 | Setting | Example | Notes |
 |---|---|---|
-| `bigquery.projectId` | `chatbot-496406` | GCP project id |
-| `bigquery.dataset` | `recon` | Dataset holding the table |
-| `bigquery.table` | `Prod_id_feat_mismatch` | Table or view |
-| `bigquery.location` | `US` | The dataset's **region**. A wrong value gives `Not found: Dataset` even when the table exists |
+| `bigquery.projectId` | `chatbot-496406` | The project the query **jobs** run in and are billed to. The tables they read live in other projects and are named in the SQL |
+| `bigquery.location` | `US` | The **region** the query runs in; it must match the source datasets' region |
 | `bigquery.credentialsPath` | `C:/Users/you/.gcp/recon-sa.json` | Absolute path to the service-account JSON key |
 
-These are already filled in for `chatbot-496406.recon.Prod_id_feat_mismatch`; only the credentials
-path needs to point at a key file that exists.
+`bigquery.dataset` and `bigquery.table` are still present but no longer used by the API — only by
+`tools/AccountStatusTableLoader`, the one-off CSV loader.
 
-The two column names are confirmed correct against that table:
+The two column names the service classifies on are produced by
+`sql/product_feature_recon.sql`:
 
 | Setting | Value |
 |---|---|
 | `bigquery.banColumn` | `BAN` (STRING) |
 | `bigquery.verdictColumn` | `Verdict` (STRING) |
 
-**You do not need to know the rest of the schema.** The query is `SELECT *` and rows are mapped
-dynamically, so whatever columns your table has are what the UI renders.
+**You do not need to know the rest of the schema.** Rows are mapped dynamically from the query's
+result schema, so whatever the SELECT list returns is what the UI renders.
 
 ### Service account permissions
 
-The key needs exactly two roles:
+Two roles, but `dataViewer` now has to cover the source datasets in the warehouse projects — not a
+dataset in your own project:
 
-| Role | Scope | Why |
-|---|---|---|
-| `roles/bigquery.dataViewer` | the dataset | read the table |
-| `roles/bigquery.jobUser` | the project | run query jobs |
+| Role | Scope |
+|---|---|
+| `roles/bigquery.jobUser` | `bigquery.projectId` (e.g. `chatbot-496406`) |
+| `roles/bigquery.dataViewer` | `da-prod-dwh-dw01`: `DP_BASE_SNOW_V`, `DP_BASE_SNOW_CM_V`, `DP_BASE_C360_V` |
+| `roles/bigquery.dataViewer` | `da-prod-rpt-finance`: `AV_BRSPD_DS_RAR`, `BRSPD_DS_RAR` |
+
+The individual tables are listed by `GET /health` under `sourceTables`, and in
+`BigQueryRepository.SOURCE_TABLES`. Without these grants every request answers:
+
+```json
+{"error":"Need access to the BigQuery. The service account used by this backend cannot read the OM / BRIM / C360 source tables ...","code":"BIGQUERY_ERROR"}
+```
+
+`bigquery.verifyOnStartup=true` dry-runs both queries at boot, so a missing grant is in the log and
+on `/health` before anyone clicks anything. A dry run validates the SQL and every table permission
+without scanning a byte.
 
 Keep the key file **outside this repository**. `.gitignore` already blocks the common filenames,
 but the safest place is somewhere like `C:\Users\<you>\.gcp\`.
 
-### Don't know your column names?
+### Changing the reconciliation logic
 
-Run this in the BigQuery console:
+Edit the `.sql` files and restart — they are read from the classpath at startup, not compiled in.
+Each writes its BAN filter as `{{BAN_KEY:<expression>}} IN UNNEST(@bans)`; `SqlTemplate` expands
+that token according to `bigquery.banMatchMode`, and the BAN values themselves always stay a bound
+query parameter. A file that never mentions `@bans` is rejected at boot rather than run unfiltered.
 
-```sql
-SELECT column_name, data_type
-FROM `PROJECT.DATASET.INFORMATION_SCHEMA.COLUMNS`
-WHERE table_name = 'YOUR_TABLE'
-ORDER BY ordinal_position;
-```
-
-Or just start the server and send one request — if a configured column does not exist, the API
-replies with the table's real column list:
+If a query stops returning a configured column, the API says so and lists the real ones:
 
 ```json
-{"error":"Column 'BAN' (bigquery.banColumn) is not in proj.ds.tbl. Available columns: account_id, verdict_pct, ...","code":"CONFIGURATION_ERROR"}
+{"error":"Column 'BAN' (bigquery.banColumn) is not returned by the reconciliation query (src/main/resources/sql/product_feature_recon.sql). Available columns: ...","code":"CONFIGURATION_ERROR"}
 ```
 
 ---
@@ -117,12 +133,13 @@ Interactive Swagger documentation is available while the server is running:
 
 `POST /check-bans` runs two independent checks on the submitted BANs:
 
-1. **Feature reconciliation** (the original check) — rows from `bigquery.table` whose Verdict is
-   not the healthy value, returned in `data`.
-2. **Account status reconciliation** — rows from `bigquery.accountStatusTable` where OM, C360 and
-   BRIM disagree on the account's status (after normalising each system's vocabulary, e.g. BRIM's
-   `Z003-INACVOLNDISCNCT` counts as *inactive*), returned in `accountStatus.data`. Reload that
-   table from a CSV with `tools/AccountStatusTableLoader`.
+1. **Feature reconciliation** (the original check) — `sql/product_feature_recon.sql`, one row per
+   BAN/product/feature across OM and BRIM. Rows whose Verdict is not the healthy value are
+   returned in `data`.
+2. **Account status reconciliation** — `sql/account_status_recon.sql`, one row per BAN with its
+   status in OM, C360 and BRIM. Accounts where the three disagree (after normalising each system's
+   vocabulary, e.g. BRIM's `Z003-INACVOLNDISCNCT` counts as *inactive*) are returned in
+   `accountStatus.data`. Set `bigquery.accountStatusTable=` (blank) to turn this check off.
 
 ### `POST /check-bans`  (alias: `POST /api/check-bans`)
 
@@ -215,24 +232,20 @@ Echoes the live wiring — usually the fastest way to answer "why is it returnin
 | Mode | Healthy when | Use for |
 |---|---|---|
 | `AUTO` | value equals `bigquery.healthyVerdict` (`100%`), **or** parses numerically to 100 | `'100%'`, `'100 %'`, `'100'`, `100`, `100.0` |
-| `PREFIX` **← this table** | value *starts with* `bigquery.healthyVerdict` | `'100% Account, product, feature matches'` |
+| `PREFIX` **← this query** | value *starts with* `bigquery.healthyVerdict` | `'100% Account, product, feature matches'` |
 | `LITERAL` | exact string match only | strict string columns |
 | `PERCENT` | numeric value == 100 | `FLOAT64`/`NUMERIC` percentages |
 | `FRACTION` | numeric value == 1.0 | columns storing a ratio (`0.85`, `1.0`) |
 
 ### Why this project uses `PREFIX`
 
-`chatbot-496406.recon.Prod_id_feat_mismatch` stores a sentence, not a bare percentage. Across its
-2,000 rows the `Verdict` column has exactly two values:
+`sql/product_feature_recon.sql` builds `Verdict` as a sentence, not a bare percentage — the healthy
+branch is the literal `'100% Account, product, feature matches'`, and the other branches are
+sentences like `'Additional Product in C360'` or `'Product ID Mismatch'`.
 
-| Value | Rows | Meaning |
-|---|---|---|
-| `100% Account, product, feature matches` | 1,662 | healthy — filtered out |
-| `Additional Product in C360` | 338 | discrepancy — returned |
-
-The literal rule from the original spec, `Verdict != '100%'`, would therefore match **every one of
-the 2,000 rows** and filter nothing. `verdictFormat=PREFIX` with `healthyVerdict=100%` implements
-the intended rule — "the verdict says 100%" — against the data as it actually is.
+The literal rule from the original spec, `Verdict != '100%'`, would therefore match **every row** and
+filter nothing. `verdictFormat=PREFIX` with `healthyVerdict=100%` implements the intended rule —
+"the verdict says 100%" — against the data as it actually is.
 
 To pin it to the exact sentence instead, use:
 
@@ -275,11 +288,11 @@ Precedence, first hit wins:
 ```
 
 Environment names are the key upper-cased with `.` → `_`, e.g. `bigquery.projectId` becomes
-`BIGQUERY_PROJECT_ID`. That means the packaged jar never has to be rebuilt to point at a
-different table:
+`BIGQUERY_PROJECT_ID`. That means the packaged jar never has to be rebuilt to bill its jobs to a
+different project:
 
 ```bash
-java -Dbigquery.table=other_table -jar target/data-recon-backend.jar
+java -Dbigquery.projectId=other-project -jar target/data-recon-backend.jar
 ```
 
 | Key | Default | Purpose |
@@ -290,19 +303,19 @@ java -Dbigquery.table=other_table -jar target/data-recon-backend.jar
 | `server.stopDelaySeconds` | `5` | Drain window on shutdown |
 | `cors.allowedOrigins` | `*` | Comma-separated origins, or `*`. Unused when going through the Vite proxy |
 | `static.dir` | `../Frontend/dist` | Built UI to serve at `/`; ignored if absent |
-| `bigquery.projectId` | — | **required** |
-| `bigquery.dataset` | — | **required** |
-| `bigquery.table` | — | **required** |
-| `bigquery.location` | `US` | Dataset region |
+| `bigquery.projectId` | — | **required** — project the query jobs run in and are billed to |
+| `bigquery.dataset` | — | Unused by the API; only `tools/AccountStatusTableLoader` reads it |
+| `bigquery.table` | — | Unused by the API; only `tools/AccountStatusTableLoader` reads it |
+| `bigquery.location` | `US` | Region the query runs in; must match the source datasets |
 | `bigquery.credentialsPath` | `$GOOGLE_APPLICATION_CREDENTIALS` | Service-account JSON key |
-| `bigquery.banColumn` | `BAN` | Account-number column |
-| `bigquery.banColumnType` | `STRING` | Adds a `CAST` in `EXACT` mode when not a string |
-| `bigquery.banMatchMode` | `NORMALIZED` | `NORMALIZED` or `EXACT` |
-| `bigquery.verdictColumn` | `Verdict` | Verdict column |
+| `bigquery.banColumn` | `BAN` | Account-number column in the query's output |
+| `bigquery.banMatchMode` | `NORMALIZED` | `NORMALIZED` or `EXACT`; drives the `{{BAN_KEY:…}}` expansion in the SQL |
+| `bigquery.verdictColumn` | `Verdict` | Verdict column in the query's output |
 | `bigquery.healthyVerdict` | `100%` | Value meaning "fully reconciled" |
-| `bigquery.verdictFormat` | `AUTO` (set to `PREFIX` for this table) | `AUTO`, `PREFIX`, `LITERAL`, `PERCENT`, `FRACTION` |
+| `bigquery.verdictFormat` | `AUTO` (set to `PREFIX` here) | `AUTO`, `PREFIX`, `LITERAL`, `PERCENT`, `FRACTION` |
 | `bigquery.nullVerdictIsHealthy` | `false` | Whether NULL passes |
-| `bigquery.verifyOnStartup` | `true` | Runs one `COUNT(*)` at boot to catch credential/region errors early |
+| `bigquery.accountStatusTable` | `account_status` | Non-blank enables the account-status check; blank disables it |
+| `bigquery.verifyOnStartup` | `true` | Dry-runs both queries at boot to catch missing grants, region and SQL errors early |
 | `query.maxBans` | `1000` | Request-size guard |
 | `query.maxRows` | `10000` | Result-size guard; sets `truncated` when hit |
 | `query.timeoutSeconds` | `120` | Job timeout |
