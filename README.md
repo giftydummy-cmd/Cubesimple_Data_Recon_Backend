@@ -25,7 +25,8 @@ Java backend  ──►  Google BigQuery Java SDK  ──►  recon.updated_thre
 
 ## 1. What you must supply
 
-Five values, all in [`application.properties`](application.properties) in this folder.
+Five values, all in [`application.properties`](src/main/resources/application.properties) — the single
+configuration file, under `src/main/resources/`.
 
 | Setting | Example | Notes |
 |---|---|---|
@@ -315,7 +316,7 @@ are **not** injected into the discrepancy table, because the backend has no row 
 Precedence, first hit wins:
 
 ```
--Dsystem.property   >   ENV_VAR   >   ./application.properties   >   jar defaults
+-Dsystem.property   >   ENV_VAR   >   ./application.properties (optional, not shipped)   >   src/main/resources/application.properties
 ```
 
 Environment names are the key upper-cased with `.` → `_`, e.g. `bigquery.projectId` becomes
@@ -362,7 +363,6 @@ Logs go to the console and to `logs/data-recon-backend.log` (14-day rotation), c
 
 ```
 Backend/
-├── application.properties              ← the file you edit
 ├── pom.xml
 ├── README.md
 └── src/main/
@@ -389,9 +389,7 @@ Backend/
     │   └── exception/  ApiException, ValidationException, ConfigurationException,
     │                   DataAccessException, GlobalExceptionHandler
     └── resources/
-        ├── application.properties      bundled defaults
-        ├── application-dev.properties  dev profile (verbose logging)
-        ├── application-prod.properties prod profile
+        ├── application.properties      ← the file you edit
         └── logback-spring.xml
 ```
 
@@ -401,7 +399,7 @@ Backend/
 
 | Symptom | Fix |
 |---|---|
-| `Missing required setting 'bigquery.projectId'` | Fill in `Backend/application.properties`. |
+| `Missing required setting 'bigquery.projectId'` | Fill in `src/main/resources/application.properties`. |
 | `Not found: Dataset …` | `bigquery.location` doesn't match the dataset's region. |
 | `accessDenied` | Grant `roles/bigquery.dataViewer` on the dataset and `roles/bigquery.jobUser` on the project. |
 | `Could not parse the service-account key` | The file must be a **service account** JSON key from the Cloud console, not an OAuth client id. |
