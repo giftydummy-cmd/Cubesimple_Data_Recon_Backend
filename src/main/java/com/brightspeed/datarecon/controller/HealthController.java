@@ -34,7 +34,7 @@ public class HealthController {
 
     @Operation(summary = "Health check",
             description = "Confirms the process is up, reports BigQuery connectivity from the "
-                    + "startup probe, and echoes the active table/column/verdict configuration.")
+                    + "startup probe, and echoes the active table, BAN column and issue rules.")
     @GetMapping({"/health", "/api/health"})
     public Map<String, Object> health() {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -45,12 +45,9 @@ public class HealthController {
         body.put("location", config.location());
         body.put("banColumn", config.banColumn());
         body.put("banMatchMode", config.banMatchMode().name());
-        body.put("verdictColumn", config.verdictColumn());
-        body.put("verdictRule", service.verdictRule());
-        // Whether Resolve can do anything is the second-most-asked question after "is it up?".
-        body.put("serviceNow", config.serviceNowConfigured()
-                ? config.serviceNowSyncUrl("{ban}")
-                : "not configured");
+        // The three rules, spelled out in terms of this table's real columns: the fastest way to
+        // tell "the rules are wired to the wrong columns" from "the data really is clean".
+        body.put("issueRules", service.issueRules());
         body.put("javaVersion", Runtime.version().toString());
         return body;
     }

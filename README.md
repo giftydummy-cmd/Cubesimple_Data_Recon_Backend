@@ -1,17 +1,24 @@
 # Data Recon — Java Backend
 
-Java 21 + Maven backend that reconciles BANs against Google BigQuery and returns **only the
-discrepancies** to the UI. No Spring Boot: HTTP is served by the JDK's built-in
-`com.sun.net.httpserver.HttpServer`.
+Java 21 + Spring Boot backend that reconciles BANs against Google BigQuery and returns **only the
+discrepancies** to the UI.
+
+Everything comes from **one table**. Each of its rows is tested against three rules, and a row can
+raise more than one — a row whose product did not match usually has an empty BRIM feature code
+too, so it is reported under both issues.
 
 ```
 Frontend (React / Vite)
         │  POST /api/check-bans  {"bans":[...]}
         ▼
-Java backend  ──►  Google BigQuery Java SDK  ──►  BigQuery
+Java backend  ──►  Google BigQuery Java SDK  ──►  recon.updated_three_issues
         │
-        └─ rows where Verdict = 100%  →  counted, then discarded (never serialised)
-           rows where Verdict ≠ 100%  →  returned as `data`
+        ├─ 1. Product ID mismatch          Status is not "Match Found"
+        ├─ 2. Feature code state mismatch  FC_Status_Clean  != Brim_FC_State
+        ├─ 3. Feature code mismatch        OM_Feature_Code  != BRIM_Feature_Code
+        │
+        └─ rows raising none of the three  →  counted, then discarded (never serialised)
+           rows raising one or more        →  returned under each issue they raised
 ```
 
 ---
@@ -24,19 +31,35 @@ Five values, all in [`application.properties`](application.properties) in this f
 |---|---|---|
 | `bigquery.projectId` | `chatbot-496406` | GCP project id |
 | `bigquery.dataset` | `recon` | Dataset holding the table |
-| `bigquery.table` | `Prod_id_feat_mismatch` | Table or view |
+| `bigquery.table` | `updated_three_issues` | Table or view — the **only** table this backend reads |
 | `bigquery.location` | `US` | The dataset's **region**. A wrong value gives `Not found: Dataset` even when the table exists |
 | `bigquery.credentialsPath` | `C:/Users/you/.gcp/recon-sa.json` | Absolute path to the service-account JSON key |
 
-These are already filled in for `chatbot-496406.recon.Prod_id_feat_mismatch`; only the credentials
+These are already filled in for `chatbot-496406.recon.updated_three_issues`; only the credentials
 path needs to point at a key file that exists.
 
-The two column names are confirmed correct against that table:
+The column names the rules read are confirmed correct against that table (all STRING):
 
 | Setting | Value |
 |---|---|
-| `bigquery.banColumn` | `BAN` (STRING) |
-| `bigquery.verdictColumn` | `Verdict` (STRING) |
+| `bigquery.banColumn` | `BAN` |
+| `bigquery.issue.statusColumn` | `Status` |
+| `bigquery.issue.fcStatusColumn` | `FC_Status_Clean` |
+| `bigquery.issue.brimFcStateColumn` | `Brim_FC_State` |
+| `bigquery.issue.omFeatureCodeColumn` | `OM_Feature_Code` |
+| `bigquery.issue.brimFeatureCodeColumn` | `BRIM_Feature_Code` |
+
+To load or reload that table from a CSV export:
+
+```bash
+mvn -q compile org.codehaus.mojo:exec-maven-plugin:3.5.0:java \
+    -Dexec.mainClass=com.brightspeed.datarecon.tools.CsvTableLoader \
+    -Dexec.args="updated_three_issues bquxjob_4fba1c78_1a000c02795.csv"
+```
+
+The loader declares every column as STRING and rewrites spaced header names to underscores.
+Both are deliberate: autodetect would type `BRIM Contract ID` as INTEGER and strip its leading
+zeros. It uses `WRITE_TRUNCATE`, so re-running replaces the table rather than appending.
 
 **You do not need to know the rest of the schema.** The query is `SELECT *` and rows are mapped
 dynamically, so whatever columns your table has are what the UI renders.
@@ -68,8 +91,11 @@ Or just start the server and send one request — if a configured column does no
 replies with the table's real column list:
 
 ```json
-{"error":"Column 'BAN' (bigquery.banColumn) is not in proj.ds.tbl. Available columns: account_id, verdict_pct, ...","code":"CONFIGURATION_ERROR"}
+{"error":"Columns Status, FC_Status_Clean are not in proj.ds.tbl. Check the bigquery.banColumn / bigquery.issue.* settings. Available columns: BAN, ...","code":"CONFIGURATION_ERROR"}
 ```
+
+This check exists because the failure it catches is silent: a column the table does not have reads
+as null on *both* sides of a comparison, so a mis-pointed rule would report every row as clean.
 
 ---
 
@@ -115,14 +141,8 @@ directly from `../Frontend/dist` — open <http://localhost:8787> and everything
 Interactive Swagger documentation is available while the server is running:
 <http://localhost:8787/swagger-ui.html> (OpenAPI JSON at `/v3/api-docs`).
 
-`POST /check-bans` runs two independent checks on the submitted BANs:
-
-1. **Feature reconciliation** (the original check) — rows from `bigquery.table` whose Verdict is
-   not the healthy value, returned in `data`.
-2. **Account status reconciliation** — rows from `bigquery.accountStatusTable` where OM, C360 and
-   BRIM disagree on the account's status (after normalising each system's vocabulary, e.g. BRIM's
-   `Z003-INACVOLNDISCNCT` counts as *inactive*), returned in `accountStatus.data`. Reload that
-   table from a CSV with `tools/AccountStatusTableLoader`.
+`POST /check-bans` runs all three rules over every row the submitted BANs have in `bigquery.table`,
+and returns one section per issue that actually fired.
 
 ### `POST /check-bans`  (alias: `POST /api/check-bans`)
 
@@ -131,49 +151,73 @@ The `/api` alias exists so the Vite dev-server proxy works unchanged.
 **Request**
 
 ```json
-{ "bans": ["BAN001", "BAN002", "BAN003"] }
+{ "bans": ["302483233", "7000011901", "313497356", "999999999"] }
 ```
 
 **Response — discrepancies found**
 
 ```json
 {
-  "totalScanned": 3,
-  "totalDiscrepancies": 1,
-  "totalHealthy": 2,
-  "rowsReturned": 3,
-  "missingBans": [],
+  "totalScanned": 4,
+  "totalIssues": 4,
+  "affectedBans": 2,
+  "cleanRows": 2,
+  "rowsReturned": 4,
+  "missingBans": ["999999999"],
   "banColumn": "BAN",
-  "verdictColumn": "Verdict",
-  "columns": ["BAN", "Verdict", "billed_service", "provisioned_service"],
-  "data": [
-    { "BAN": "BAN002", "Verdict": "85%", "billed_service": "Fiber 1G", "provisioned_service": "Fiber 500M" }
+  "columns": ["BAN", "Effective_Account_Type", "OM_Product_ID", "…all 28…"],
+  "issues": [
+    {
+      "code": "PRODUCT_ID_MISMATCH",
+      "title": "Product ID mismatch",
+      "summary": "The product could not be matched between OM and BRIM.",
+      "rule": "Status is not \"Match Found\"",
+      "severity": "High",
+      "columns": ["BAN", "Service_Indentifier", "OM_Product_ID", "BRIM_Product_ID", "Match_Source", "Status"],
+      "rowCount": 1,
+      "banCount": 1,
+      "data": [
+        { "BAN": "302483233", "Status": "No Match Found", "…": "…",
+          "_issues": ["PRODUCT_ID_MISMATCH", "FEATURE_CODE_STATE_MISMATCH", "FEATURE_CODE_MISMATCH"] }
+      ]
+    }
   ],
   "sql": "SELECT *\nFROM `proj.ds.tbl`\nWHERE UPPER(TRIM(CAST(`BAN` AS STRING))) IN UNNEST(@bans)",
   "jobId": "data-recon-6f1c…",
   "elapsedMs": 812,
   "truncated": false,
-  "message": "1 discrepancy found. 2 healthy rows were filtered out."
+  "message": "2 accounts have 3 kinds of issue: 1 x Product ID mismatch, 2 x Feature code state mismatch, 1 x Feature code mismatch. 2 clean rows were filtered out. 1 BAN was not found in the reconciliation table: 999999999."
 }
 ```
 
-Entries in `data` are the **source rows verbatim** — keys are your real BigQuery column names.
-`banColumn` and `verdictColumn` tell the frontend which of those keys to treat specially, which is
-what lets the UI render an unknown table without a code change.
+Points worth knowing about this shape:
+
+- Entries in `data` are the **source rows** — keys are your real BigQuery column names, which is
+  what lets the UI render the table without a code change. `banColumn` says which key holds the
+  account number.
+- `_issues` is the one added key: every issue code *that same row* raised. A row appears once per
+  issue it raised, so `_issues` is how the UI can show, under "Product ID mismatch", that the row
+  in front of you also has the other two problems.
+- Each group's `columns` is the compact subset worth showing by default; the top-level `columns`
+  is the full schema, behind the UI's "Show all columns" toggle.
+- `totalIssues` counts issue *rows* (a row raising three issues contributes three);
+  `affectedBans` counts distinct accounts. They are not meant to agree.
+- Issue types nobody has are **omitted** from `issues` rather than sent as empty sections.
 
 **Response — everything reconciled**
 
 ```json
 {
   "totalScanned": 3,
-  "totalDiscrepancies": 0,
-  "totalHealthy": 3,
-  "data": [],
-  "message": "No discrepancies found. 3 accounts are fully reconciled (Verdict 100%)."
+  "totalIssues": 0,
+  "affectedBans": 0,
+  "cleanRows": 3,
+  "issues": [],
+  "message": "No discrepancies found. 3 rows are fully reconciled across all three checks."
 }
 ```
 
-Healthy rows are dropped inside the service layer, so a 100% account is never serialised and
+Clean rows are dropped inside the service layer, so a fully reconciled row is never serialised and
 cannot reach the browser.
 
 **Errors** — always JSON, never a stack trace:
@@ -201,53 +245,53 @@ Echoes the live wiring — usually the fastest way to answer "why is it returnin
   "location": "US",
   "banColumn": "BAN",
   "banMatchMode": "NORMALIZED",
-  "verdictColumn": "Verdict",
-  "verdictRule": "format=auto healthy='100%' nullIsHealthy=false"
+  "issueRules": "PRODUCT_ID_MISMATCH: Status is not \"Match Found\" | FEATURE_CODE_STATE_MISMATCH: FC_Status_Clean != Brim_FC_State (case-insensitive) | FEATURE_CODE_MISMATCH: OM_Feature_Code != BRIM_Feature_Code (case-insensitive)"
 }
 ```
 
+`issueRules` spells the three rules out against this table's real column names. It is the quickest
+way to tell "the rules are pointed at the wrong columns" apart from "the data really is clean".
+
 ---
 
-## 4. How the Verdict rule works
+## 4. The three issue rules
 
-`bigquery.verdictFormat` controls what counts as "fully reconciled":
+All three run on every row of `bigquery.table`. They are evaluated in Java
+(`util/IssueEvaluator.java`), not pushed into the `WHERE` clause, so the rules are defined exactly
+once and the same result set still yields honest `cleanRows` and `missingBans` counts — a
+filtering query would destroy both.
 
-| Mode | Healthy when | Use for |
-|---|---|---|
-| `AUTO` | value equals `bigquery.healthyVerdict` (`100%`), **or** parses numerically to 100 | `'100%'`, `'100 %'`, `'100'`, `100`, `100.0` |
-| `PREFIX` **← this table** | value *starts with* `bigquery.healthyVerdict` | `'100% Account, product, feature matches'` |
-| `LITERAL` | exact string match only | strict string columns |
-| `PERCENT` | numeric value == 100 | `FLOAT64`/`NUMERIC` percentages |
-| `FRACTION` | numeric value == 1.0 | columns storing a ratio (`0.85`, `1.0`) |
+| # | Code | Fires when | Severity |
+|---|---|---|---|
+| 1 | `PRODUCT_ID_MISMATCH` | `Status` is anything other than `Match Found` | High |
+| 2 | `FEATURE_CODE_STATE_MISMATCH` | `FC_Status_Clean` differs from `Brim_FC_State` | Medium |
+| 3 | `FEATURE_CODE_MISMATCH` | `OM_Feature_Code` differs from `BRIM_Feature_Code` | High |
 
-### Why this project uses `PREFIX`
+### Comparisons are trimmed and case-insensitive
 
-`chatbot-496406.recon.Prod_id_feat_mismatch` stores a sentence, not a bare percentage. Across its
-2,000 rows the `Verdict` column has exactly two values:
+This is load-bearing, not a nicety. OM writes `Active` into `FC_Status_Clean` while BRIM writes
+`ACTIVE` into `Brim_FC_State` for the very same state, so a literal comparison reports **every one
+of the 25,750 rows** as a state mismatch. Case-insensitively it reports the real 6,020.
 
-| Value | Rows | Meaning |
-|---|---|---|
-| `100% Account, product, feature matches` | 1,662 | healthy — filtered out |
-| `Additional Product in C360` | 338 | discrepancy — returned |
+### Blank on one side is a mismatch; blank on both is not
 
-The literal rule from the original spec, `Verdict != '100%'`, would therefore match **every one of
-the 2,000 rows** and filter nothing. `verdictFormat=PREFIX` with `healthyVerdict=100%` implements
-the intended rule — "the verdict says 100%" — against the data as it actually is.
+BRIM not carrying the feature OM provisioned is exactly the discrepancy this console exists to
+surface, so `L40AFVGF` vs `""` is an issue. Two empty values are not: there is nothing for the two
+systems to disagree about.
 
-To pin it to the exact sentence instead, use:
+### One row can raise several issues
 
-```properties
-bigquery.healthyVerdict=100% Account, product, feature matches
-bigquery.verdictFormat=LITERAL
-```
+The three rules are independent, and in the current table they overlap heavily — when a product
+cannot be matched, the feature columns on that row are empty too. Over all 25,750 rows:
 
-Two deliberate choices worth knowing:
+| Row raises | Rows |
+|---|---|
+| nothing (clean) | 19,730 |
+| all three issues | 5,518 |
+| feature code state only | 502 |
 
-- **`AUTO` never treats `1.0` as healthy.** A column storing ratios and a column storing percentages
-  are indistinguishable from one row, and guessing wrong would make a genuine 1% account vanish.
-  The server logs a one-time warning telling you to set `FRACTION` if it sees such a value.
-- **A NULL or empty verdict is a discrepancy**, not a pass (`bigquery.nullVerdictIsHealthy=false`).
-  Showing an extra row is a nuisance; hiding a broken account is a defect.
+Such a row is returned under **each** issue it raised, and carries `_issues` so the UI can say so.
+5,773 of the table's 22,280 distinct BANs have at least one issue.
 
 ## 5. How BANs are matched
 
@@ -298,10 +342,12 @@ java -Dbigquery.table=other_table -jar target/data-recon-backend.jar
 | `bigquery.banColumn` | `BAN` | Account-number column |
 | `bigquery.banColumnType` | `STRING` | Adds a `CAST` in `EXACT` mode when not a string |
 | `bigquery.banMatchMode` | `NORMALIZED` | `NORMALIZED` or `EXACT` |
-| `bigquery.verdictColumn` | `Verdict` | Verdict column |
-| `bigquery.healthyVerdict` | `100%` | Value meaning "fully reconciled" |
-| `bigquery.verdictFormat` | `AUTO` (set to `PREFIX` for this table) | `AUTO`, `PREFIX`, `LITERAL`, `PERCENT`, `FRACTION` |
-| `bigquery.nullVerdictIsHealthy` | `false` | Whether NULL passes |
+| `bigquery.issue.statusColumn` | `Status` | Issue 1: column compared against the match value |
+| `bigquery.issue.statusMatchValue` | `Match Found` | The one value of that column meaning "matched" |
+| `bigquery.issue.fcStatusColumn` | `FC_Status_Clean` | Issue 2: OM's feature state |
+| `bigquery.issue.brimFcStateColumn` | `Brim_FC_State` | Issue 2: BRIM's feature state |
+| `bigquery.issue.omFeatureCodeColumn` | `OM_Feature_Code` | Issue 3: OM's feature code |
+| `bigquery.issue.brimFeatureCodeColumn` | `BRIM_Feature_Code` | Issue 3: BRIM's feature code |
 | `bigquery.verifyOnStartup` | `true` | Runs one `COUNT(*)` at boot to catch credential/region errors early |
 | `query.maxBans` | `1000` | Request-size guard |
 | `query.maxRows` | `10000` | Result-size guard; sets `truncated` when hit |
@@ -333,12 +379,13 @@ Backend/
     │   │   └── HealthController.java   GET /health
     │   ├── service/
     │   │   ├── ReconciliationService.java   service interface
-    │   │   └── impl/ReconciliationServiceImpl.java  the Verdict rule; drops healthy rows
+    │   │   └── impl/ReconciliationServiceImpl.java  groups rows by issue; drops clean rows
     │   ├── repository/
     │   │   └── BigQueryRepository.java parameterised query, job execution, error mapping
-    │   ├── model/  QueryOutcome, ReconRecord
-    │   ├── dto/    CheckBansRequest, CheckBansResponse, ErrorResponse
-    │   ├── util/   JsonUtil, BanUtil, RowMapper, VerdictEvaluator
+    │   ├── tools/  CsvTableLoader — loads a CSV into a table (not a bean; run on demand)
+    │   ├── model/  QueryOutcome, IssueType
+    │   ├── dto/    CheckBansRequest, CheckBansResponse, IssueGroup, ErrorResponse
+    │   ├── util/   JsonUtil, BanUtil, RowMapper, IssueEvaluator ← the three rules
     │   └── exception/  ApiException, ValidationException, ConfigurationException,
     │                   DataAccessException, GlobalExceptionHandler
     └── resources/
@@ -358,8 +405,9 @@ Backend/
 | `Not found: Dataset …` | `bigquery.location` doesn't match the dataset's region. |
 | `accessDenied` | Grant `roles/bigquery.dataViewer` on the dataset and `roles/bigquery.jobUser` on the project. |
 | `Could not parse the service-account key` | The file must be a **service account** JSON key from the Cloud console, not an OAuth client id. |
-| `Column 'X' … is not in …` | The error lists the table's real columns; copy the right name into `bigquery.banColumn` / `bigquery.verdictColumn`. |
+| `Columns X, Y … are not in …` | The error lists the table's real columns; copy the right names into `bigquery.banColumn` / `bigquery.issue.*`. |
 | Table renders but everything is "not found" | Your BANs are stored in a different format than pasted. Check a raw value in BigQuery, and consider `bigquery.banMatchMode=NORMALIZED`. |
-| Rows you expect to be hidden are shown | Your verdict values aren't literally `100%`. Check `/health` → `verdictRule`, then set `bigquery.healthyVerdict` / `bigquery.verdictFormat`. |
+| **Every** row is reported as a state mismatch | Almost certainly a case difference (`Active` vs `ACTIVE`) that a custom build stopped folding. Comparisons must stay case-insensitive; check `IssueEvaluator.canon`. |
+| No issues at all, on BANs you know are broken | The rules are pointed at columns the table doesn't have, so both sides read null and compare equal. Check `/health` → `issueRules`. |
 | `Port 8787 … is already in use` | Set `server.port`, and update the proxy target in `Frontend/vite.config.ts` to match. |
 | UI shows "Cannot reach the Java backend" | The backend isn't running, or it's on a different port than the Vite proxy expects. |

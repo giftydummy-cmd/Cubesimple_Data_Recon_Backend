@@ -16,6 +16,7 @@ public class OpenApiConfig {
                 .version("1.0.0")
                 .description("BigQuery reconciliation API. Checks BANs against "
                         + config.projectId() + "." + config.dataset() + "." + config.table()
-                        + " and returns only the rows whose Verdict is not the healthy value."));
+                        + " for product ID, feature code state and feature code mismatches, and "
+                        + "returns only the rows that raise at least one of them."));
     }
 }

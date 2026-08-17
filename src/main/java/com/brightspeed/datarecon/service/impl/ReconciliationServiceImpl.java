@@ -2,23 +2,24 @@ package com.brightspeed.datarecon.service.impl;
 
 import com.brightspeed.datarecon.config.AppConfig;
 import com.brightspeed.datarecon.config.AppConfig.BanMatchMode;
-import com.brightspeed.datarecon.dto.AccountStatusResult;
 import com.brightspeed.datarecon.dto.CheckBansResponse;
+import com.brightspeed.datarecon.dto.IssueGroup;
 import com.brightspeed.datarecon.exception.ConfigurationException;
 import com.brightspeed.datarecon.exception.ValidationException;
+import com.brightspeed.datarecon.model.IssueType;
 import com.brightspeed.datarecon.model.QueryOutcome;
-import com.brightspeed.datarecon.model.ReconRecord;
 import com.brightspeed.datarecon.repository.BigQueryRepository;
 import com.brightspeed.datarecon.service.ReconciliationService;
-import com.brightspeed.datarecon.util.AccountStatusEvaluator;
 import com.brightspeed.datarecon.util.BanUtil;
-import com.brightspeed.datarecon.util.VerdictEvaluator;
+import com.brightspeed.datarecon.util.IssueEvaluator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,26 +28,40 @@ import java.util.Set;
  * The reconciliation rule, in one place:
  * <ol>
  *   <li>normalise and validate the requested BANs;</li>
- *   <li>fetch their rows from BigQuery;</li>
- *   <li>classify each row by its Verdict;</li>
- *   <li>return <em>only</em> the discrepancies.</li>
+ *   <li>fetch their rows from the single issue table;</li>
+ *   <li>run all three rules over every row;</li>
+ *   <li>return <em>only</em> the rows that raised at least one, grouped by issue.</li>
  * </ol>
- * Healthy rows are counted and dropped inside this method — they never reach the controller, so
- * there is no path by which a 100% account can appear in the UI.
+ *
+ * <p>Clean rows are counted and dropped inside this method — they never reach the controller, so
+ * there is no path by which a fully reconciled row can appear in the UI. A row raising two issues
+ * is emitted under both groups, because the operator works one issue at a time.
+ *
+ * <p>All three rules are evaluated in Java rather than pushed into the WHERE clause. The rules are
+ * then defined exactly once ({@link IssueEvaluator}), and the same result set still yields honest
+ * "clean rows" and "BAN not in the table" counts — both of which a filtering query would destroy.
  */
 @Service
 public class ReconciliationServiceImpl implements ReconciliationService {
 
     private static final Logger log = LoggerFactory.getLogger(ReconciliationServiceImpl.class);
 
+    /**
+     * Key added to every returned row listing all the issue codes that row raised. Underscored so
+     * it cannot collide with a BigQuery column name, and absent from {@code columns}, so it never
+     * appears as a column in the UI's table — it is there so a row shown under one issue can say
+     * that it also has the other two.
+     */
+    public static final String ISSUE_CODES_KEY = "_issues";
+
     private final BigQueryRepository repository;
     private final AppConfig config;
-    private final VerdictEvaluator verdictEvaluator;
+    private final IssueEvaluator evaluator;
 
     public ReconciliationServiceImpl(BigQueryRepository repository, AppConfig config) {
         this.repository = repository;
         this.config = config;
-        this.verdictEvaluator = new VerdictEvaluator(config);
+        this.evaluator = new IssueEvaluator(config);
     }
 
     @Override
@@ -62,104 +77,87 @@ public class ReconciliationServiceImpl implements ReconciliationService {
         QueryOutcome outcome = repository.fetchByBans(queryBans);
         assertColumnsPresent(outcome.columns());
 
-        List<ReconRecord> classified = classify(outcome);
+        // Insertion order is the enum's declaration order, so the console always lists the three
+        // issues in the same sequence no matter which of them the data happens to raise.
+        Map<IssueType, List<Map<String, Object>>> byIssue = new EnumMap<>(IssueType.class);
+        Map<IssueType, Set<String>> bansByIssue = new EnumMap<>(IssueType.class);
+        for (IssueType type : IssueType.values()) {
+            byIssue.put(type, new ArrayList<>());
+            bansByIssue.put(type, new HashSet<>());
+        }
 
-        List<Map<String, Object>> discrepancies = new ArrayList<>();
-        int healthyCount = 0;
         Set<String> foundBans = new HashSet<>();
+        Set<String> affectedBans = new HashSet<>();
+        int cleanRows = 0;
 
-        for (ReconRecord record : classified) {
-            foundBans.add(BanUtil.normalize(record.ban()));
-            if (record.healthy()) {
-                healthyCount++;          // counted, then deliberately discarded
-            } else {
-                discrepancies.add(record.fields());
+        for (Map<String, Object> row : outcome.rows()) {
+            String ban = BanUtil.normalize(textOf(row.get(config.banColumn())));
+            foundBans.add(ban);
+
+            List<IssueType> issues = evaluator.evaluate(row);
+            if (issues.isEmpty()) {
+                cleanRows++;             // counted, then deliberately discarded
+                continue;
+            }
+            affectedBans.add(ban);
+
+            // One enriched copy shared by every group this row lands in, so the row carries its
+            // full set of findings wherever it is shown. The source row is left untouched.
+            Map<String, Object> enriched = new LinkedHashMap<>(row);
+            enriched.put(ISSUE_CODES_KEY, issues.stream().map(IssueType::code).toList());
+
+            for (IssueType type : issues) {
+                byIssue.get(type).add(enriched);
+                bansByIssue.get(type).add(ban);
             }
         }
 
-        // The status table is queried before computing "missing": a BAN that only exists there
-        // (like an account with a status mismatch but no feature rows) is found, not missing.
-        AccountStatusCheck acctCheck = checkAccountStatus(queryBans);
+        List<IssueGroup> groups = new ArrayList<>(IssueType.values().length);
+        int totalIssues = 0;
+        for (IssueType type : IssueType.values()) {
+            List<Map<String, Object>> rows = byIssue.get(type);
+            if (rows.isEmpty()) {
+                continue;                // an issue nobody has is not a section worth rendering
+            }
+            totalIssues += rows.size();
+            groups.add(new IssueGroup(
+                    type.code(),
+                    type.title(),
+                    type.summary(),
+                    evaluator.ruleFor(type),
+                    type.severity(),
+                    evaluator.compactColumnsFor(type, outcome.columns()),
+                    rows.size(),
+                    bansByIssue.get(type).size(),
+                    List.copyOf(rows)));
+        }
 
         List<String> missing = new ArrayList<>();
         for (String ban : cleaned) {
-            String normalized = BanUtil.normalize(ban);
-            if (!foundBans.contains(normalized) && !acctCheck.foundBans().contains(normalized)) {
+            if (!foundBans.contains(BanUtil.normalize(ban))) {
                 missing.add(ban);
             }
         }
 
-        log.info("Checked {} BAN(s): {} discrepancy row(s), {} healthy row(s) suppressed, {} not found",
-                cleaned.size(), discrepancies.size(), healthyCount, missing.size());
+        log.info("Checked {} BAN(s): {} issue row(s) across {} group(s), {} BAN(s) affected, "
+                        + "{} clean row(s) suppressed, {} not found",
+                cleaned.size(), totalIssues, groups.size(), affectedBans.size(), cleanRows, missing.size());
 
         return new CheckBansResponse(
                 cleaned.size(),
-                discrepancies.size(),
-                healthyCount,
+                totalIssues,
+                affectedBans.size(),
+                cleanRows,
                 outcome.rows().size(),
                 List.copyOf(missing),
                 config.banColumn(),
-                config.verdictColumn(),
                 outcome.columns(),
-                List.copyOf(discrepancies),
+                List.copyOf(groups),
                 outcome.sql(),
                 outcome.jobId(),
                 outcome.elapsedMs(),
                 outcome.truncated(),
-                buildMessage(discrepancies.size(), healthyCount, missing),
-                acctCheck.result());
-    }
-
-    /** Everything the account-status query taught us: the API section plus which BANs it found. */
-    private record AccountStatusCheck(AccountStatusResult result, Set<String> foundBans) {
-    }
-
-    /**
-     * Second, independent check: does the account's status agree between OM, C360 and BRIM?
-     * A failure here must not take down the primary reconciliation result, so any exception is
-     * reported inside the section rather than propagated.
-     */
-    private AccountStatusCheck checkAccountStatus(List<String> queryBans) {
-        if (config.accountStatusTable().isBlank()) {
-            return new AccountStatusCheck(null, Set.of());
-        }
-        try {
-            QueryOutcome outcome = repository.fetchAccountStatusByBans(queryBans);
-
-            List<Map<String, Object>> mismatched = new ArrayList<>();
-            Set<String> found = new HashSet<>();
-            for (Map<String, Object> row : outcome.rows()) {
-                Object ban = row.get(config.accountStatusBanColumn());
-                found.add(BanUtil.normalize(ban == null ? "" : String.valueOf(ban)));
-                if (AccountStatusEvaluator.isMismatch(
-                        row.get(config.accountStatusOmColumn()),
-                        row.get(config.accountStatusC360Column()),
-                        row.get(config.accountStatusBrimColumn()))) {
-                    mismatched.add(row);
-                }
-            }
-
-            log.info("Account status check: {} of {} row(s) mismatch across OM/C360/BRIM",
-                    mismatched.size(), outcome.rows().size());
-
-            String message = mismatched.isEmpty()
-                    ? "No account status mismatches found."
-                    : mismatched.size() + (mismatched.size() == 1 ? " account has" : " accounts have")
-                            + " an account status mismatch across OM / C360 / BRIM.";
-            return new AccountStatusCheck(new AccountStatusResult(
-                    mismatched.size(),
-                    config.accountStatusBanColumn(),
-                    outcome.columns(),
-                    List.copyOf(mismatched),
-                    message), found);
-
-        } catch (RuntimeException e) {
-            log.error("Account status check failed (primary reconciliation result is unaffected): {}",
-                    e.getMessage(), e);
-            return new AccountStatusCheck(new AccountStatusResult(
-                    0, config.accountStatusBanColumn(), List.of(), List.of(),
-                    "Account status check failed: " + e.getMessage()), Set.of());
-        }
+                buildMessage(groups, affectedBans.size(), cleanRows, missing));
     }
 
     private void validate(List<String> bans) {
@@ -178,53 +176,45 @@ public class ReconciliationServiceImpl implements ReconciliationService {
     }
 
     /**
-     * Fails loudly, and usefully, when the configured column names do not exist in the table. The
-     * actual column list is included because that is the one thing an operator needs to fix it.
+     * Fails loudly, and usefully, when a configured column does not exist in the table. Without
+     * this a repointed table would quietly report every row as clean, because a missing column
+     * reads as null on both sides of a comparison. The actual column list is included because that
+     * is the one thing an operator needs in order to fix it.
      */
     private void assertColumnsPresent(List<String> columns) {
-        if (!columns.contains(config.banColumn())) {
-            throw new ConfigurationException("Column '" + config.banColumn()
-                    + "' (bigquery.banColumn) is not in " + repository.targetTable()
-                    + ". Available columns: " + String.join(", ", columns));
-        }
-        if (!columns.contains(config.verdictColumn())) {
-            throw new ConfigurationException("Column '" + config.verdictColumn()
-                    + "' (bigquery.verdictColumn) is not in " + repository.targetTable()
-                    + ". Available columns: " + String.join(", ", columns));
+        List<String> absent = evaluator.requiredColumns().stream()
+                .filter(required -> !columns.contains(required))
+                .toList();
+        if (!absent.isEmpty()) {
+            throw new ConfigurationException("Column" + (absent.size() == 1 ? " " : "s ")
+                    + String.join(", ", absent) + (absent.size() == 1 ? " is" : " are")
+                    + " not in " + repository.targetTable()
+                    + ". Check the bigquery.banColumn / bigquery.issue.* settings. Available columns: "
+                    + String.join(", ", columns));
         }
     }
 
-    private List<ReconRecord> classify(QueryOutcome outcome) {
-        List<ReconRecord> records = new ArrayList<>(outcome.rows().size());
-        for (Map<String, Object> row : outcome.rows()) {
-            Object banValue = row.get(config.banColumn());
-            Object verdictValue = row.get(config.verdictColumn());
-            records.add(new ReconRecord(
-                    banValue == null ? "" : String.valueOf(banValue),
-                    verdictValue == null ? null : String.valueOf(verdictValue),
-                    verdictEvaluator.isHealthy(verdictValue),
-                    row));
-        }
-        return records;
-    }
-
-    private String buildMessage(int discrepancies, int healthy, List<String> missing) {
-        if (discrepancies == 0) {
-            StringBuilder sb = new StringBuilder("No discrepancies found.");
-            if (healthy > 0) {
-                sb.append(' ').append(healthy)
-                        .append(healthy == 1 ? " account is" : " accounts are")
-                        .append(" fully reconciled (Verdict ").append(config.healthyVerdict()).append(").");
-            }
-            appendMissing(sb, missing);
-            return sb.toString();
-        }
-
+    private String buildMessage(List<IssueGroup> groups, int affectedBans, int cleanRows, List<String> missing) {
         StringBuilder sb = new StringBuilder();
-        sb.append(discrepancies).append(discrepancies == 1 ? " discrepancy" : " discrepancies").append(" found.");
-        if (healthy > 0) {
-            sb.append(' ').append(healthy).append(" healthy row")
-                    .append(healthy == 1 ? " was" : "s were").append(" filtered out.");
+        if (groups.isEmpty()) {
+            sb.append("No discrepancies found.");
+            if (cleanRows > 0) {
+                sb.append(' ').append(cleanRows).append(cleanRows == 1 ? " row is" : " rows are")
+                        .append(" fully reconciled across all three checks.");
+            }
+        } else {
+            sb.append(affectedBans).append(affectedBans == 1 ? " account has " : " accounts have ")
+                    .append(groups.size() == 1 ? "1 issue" : groups.size() + " kinds of issue")
+                    .append(": ");
+            List<String> parts = new ArrayList<>(groups.size());
+            for (IssueGroup group : groups) {
+                parts.add(group.rowCount() + " x " + group.title());
+            }
+            sb.append(String.join(", ", parts)).append('.');
+            if (cleanRows > 0) {
+                sb.append(' ').append(cleanRows).append(" clean row")
+                        .append(cleanRows == 1 ? " was" : "s were").append(" filtered out.");
+            }
         }
         appendMissing(sb, missing);
         return sb.toString();
@@ -236,7 +226,7 @@ public class ReconciliationServiceImpl implements ReconciliationService {
         }
         sb.append(' ').append(missing.size())
                 .append(missing.size() == 1 ? " BAN was" : " BANs were")
-                .append(" not found in any reconciliation table: ");
+                .append(" not found in the reconciliation table: ");
         // Keep the message readable when someone pastes a thousand unknown accounts.
         List<String> shown = missing.size() > 10 ? missing.subList(0, 10) : missing;
         sb.append(String.join(", ", shown));
@@ -246,9 +236,13 @@ public class ReconciliationServiceImpl implements ReconciliationService {
         sb.append('.');
     }
 
-    /** Used by the health endpoint to echo the active rule. */
+    private static String textOf(Object value) {
+        return value == null ? "" : String.valueOf(value);
+    }
+
+    /** Used by the health endpoint to echo the active rules. */
     @Override
-    public String verdictRule() {
-        return verdictEvaluator.describe();
+    public String issueRules() {
+        return evaluator.describe();
     }
 }

@@ -59,26 +59,14 @@ public final class AppConfig {
     private final String banColumn;
     private final String banColumnType;
     private final BanMatchMode banMatchMode;
-    private final String verdictColumn;
-    private final String healthyVerdict;
-    private final VerdictFormat verdictFormat;
-    private final boolean nullVerdictIsHealthy;
 
-    // --- account status recon (OM vs C360 vs BRIM) ---
-    private final String accountStatusTable;
-    private final String accountStatusBanColumn;
-    private final String accountStatusOmColumn;
-    private final String accountStatusC360Column;
-    private final String accountStatusBrimColumn;
-
-    // --- ServiceNow OM -> C360 account status sync ---
-    private final boolean serviceNowEnabled;
-    private final String serviceNowBaseUrl;
-    private final String serviceNowSyncPath;
-    private final String serviceNowUsername;
-    private final String serviceNowPassword;
-    private final int serviceNowTimeoutMs;
-    private final boolean serviceNowVerifyBeforeSync;
+    // --- the three issue rules ---
+    private final String statusColumn;
+    private final String statusMatchValue;
+    private final String fcStatusColumn;
+    private final String brimFcStateColumn;
+    private final String omFeatureCodeColumn;
+    private final String brimFeatureCodeColumn;
 
     // --- query execution ---
     private final int maxBans;
@@ -91,23 +79,6 @@ public final class AppConfig {
         EXACT,
         /** Compare {@code UPPER(TRIM(CAST(col AS STRING)))}. Survives case/whitespace drift. */
         NORMALIZED
-    }
-
-    public enum VerdictFormat {
-        /** Literal match against {@code bigquery.healthyVerdict}, then numeric "== 100". */
-        AUTO,
-        /** Strictly a string comparison against {@code bigquery.healthyVerdict}. */
-        LITERAL,
-        /**
-         * The value <em>starts with</em> {@code bigquery.healthyVerdict}, case-insensitively.
-         * For verdict columns that hold a sentence, e.g.
-         * {@code "100% Account, product, feature matches"} against a healthy value of {@code "100%"}.
-         */
-        PREFIX,
-        /** Numeric, where 100 means healthy ("85%", "100", 99.5). */
-        PERCENT,
-        /** Numeric ratio, where 1.0 means healthy (0.85, 1.0). */
-        FRACTION
     }
 
     private AppConfig(Properties props) {
@@ -132,24 +103,14 @@ public final class AppConfig {
         this.banColumn = requiredColumn("bigquery.banColumn");
         this.banColumnType = str("bigquery.banColumnType", "STRING").toUpperCase(Locale.ROOT);
         this.banMatchMode = enumVal("bigquery.banMatchMode", BanMatchMode.class, BanMatchMode.NORMALIZED);
-        this.verdictColumn = requiredColumn("bigquery.verdictColumn");
-        this.healthyVerdict = str("bigquery.healthyVerdict", "100%");
-        this.verdictFormat = enumVal("bigquery.verdictFormat", VerdictFormat.class, VerdictFormat.AUTO);
-        this.nullVerdictIsHealthy = boolVal("bigquery.nullVerdictIsHealthy", false);
 
-        this.accountStatusTable = str("bigquery.accountStatusTable", "account_status");
-        this.accountStatusBanColumn = column("bigquery.accountStatus.banColumn", "Billing_Account_Number");
-        this.accountStatusOmColumn = column("bigquery.accountStatus.omColumn", "OM_Account_Status");
-        this.accountStatusC360Column = column("bigquery.accountStatus.c360Column", "C360_Account_Status");
-        this.accountStatusBrimColumn = column("bigquery.accountStatus.brimColumn", "BRIM_Account_Status");
-
-        this.serviceNowEnabled = boolVal("servicenow.enabled", true);
-        this.serviceNowBaseUrl = trimTrailingSlash(str("servicenow.baseUrl", ""));
-        this.serviceNowSyncPath = str("servicenow.syncPath", "/api/fobr/data_recon/om_c360_sync/{ban}");
-        this.serviceNowUsername = str("servicenow.username", "");
-        this.serviceNowPassword = str("servicenow.password", "");
-        this.serviceNowTimeoutMs = intVal("servicenow.timeoutSeconds", 60, 1, 600) * 1000;
-        this.serviceNowVerifyBeforeSync = boolVal("servicenow.verifyBeforeSync", true);
+        this.statusColumn = column("bigquery.issue.statusColumn", "Status");
+        // Not a column name, so it is free text: it is compared, never interpolated into SQL.
+        this.statusMatchValue = str("bigquery.issue.statusMatchValue", "Match Found");
+        this.fcStatusColumn = column("bigquery.issue.fcStatusColumn", "FC_Status_Clean");
+        this.brimFcStateColumn = column("bigquery.issue.brimFcStateColumn", "Brim_FC_State");
+        this.omFeatureCodeColumn = column("bigquery.issue.omFeatureCodeColumn", "OM_Feature_Code");
+        this.brimFeatureCodeColumn = column("bigquery.issue.brimFeatureCodeColumn", "BRIM_Feature_Code");
 
         this.maxBans = intVal("query.maxBans", 1000, 1, 100_000);
         this.maxRows = intVal("query.maxRows", 10_000, 1, 1_000_000);
@@ -312,50 +273,13 @@ public final class AppConfig {
         return List.copyOf(out);
     }
 
-    /** Keeps {@code servicenow.baseUrl} and {@code servicenow.syncPath} from doubling the slash. */
-    private static String trimTrailingSlash(String value) {
-        String v = value.trim();
-        while (v.endsWith("/")) {
-            v = v.substring(0, v.length() - 1);
-        }
-        return v;
-    }
-
-    /**
-     * The ServiceNow leg is optional: a deployment with no instance configured still runs, and the
-     * resolve endpoint answers with a clear 503 instead of failing at boot. But a
-     * <em>half</em>-configured instance is always a mistake, so that fails loudly here.
-     */
-    private void validateServiceNow() {
-        if (!serviceNowEnabled || serviceNowBaseUrl.isBlank()) {
-            return;
-        }
-        if (!serviceNowBaseUrl.startsWith("http://") && !serviceNowBaseUrl.startsWith("https://")) {
-            throw new ConfigurationException("servicenow.baseUrl must start with http:// or https:// but was '"
-                    + serviceNowBaseUrl + "'.");
-        }
-        if (!serviceNowSyncPath.startsWith("/")) {
-            throw new ConfigurationException("servicenow.syncPath must start with '/' but was '"
-                    + serviceNowSyncPath + "'.");
-        }
-        if (!serviceNowSyncPath.contains("{ban}")) {
-            throw new ConfigurationException("servicenow.syncPath must contain the {ban} placeholder so the "
-                    + "account number can be substituted, but was '" + serviceNowSyncPath + "'.");
-        }
-        if (serviceNowUsername.isBlank() || serviceNowPassword.isBlank()) {
-            throw new ConfigurationException("servicenow.baseUrl is set but servicenow.username / "
-                    + "servicenow.password are not. Set both, or clear servicenow.baseUrl to disable the "
-                    + "ServiceNow sync.");
-        }
-    }
-
     private void validateIdentifiers() {
-        validateServiceNow();
         checkIdentifier("bigquery.projectId", projectId);
         checkIdentifier("bigquery.dataset", dataset);
         checkIdentifier("bigquery.table", table);
-        if (!accountStatusTable.isBlank()) {
-            checkIdentifier("bigquery.accountStatusTable", accountStatusTable);
+        if (statusMatchValue.isBlank()) {
+            throw new ConfigurationException("bigquery.issue.statusMatchValue must not be blank — it is the "
+                    + "value of '" + statusColumn + "' that means the product matched.");
         }
         if (!SAFE_IDENTIFIER.matcher(location).matches()) {
             throw new ConfigurationException("bigquery.location '" + location + "' is not a valid region name.");
@@ -391,40 +315,19 @@ public final class AppConfig {
     public String banColumn() { return banColumn; }
     public String banColumnType() { return banColumnType; }
     public BanMatchMode banMatchMode() { return banMatchMode; }
-    public String verdictColumn() { return verdictColumn; }
-    public String healthyVerdict() { return healthyVerdict; }
-    public VerdictFormat verdictFormat() { return verdictFormat; }
-    public boolean nullVerdictIsHealthy() { return nullVerdictIsHealthy; }
 
-    /** Table for the OM vs C360 vs BRIM account-status check; blank disables that check. */
-    public String accountStatusTable() { return accountStatusTable; }
-    public String accountStatusBanColumn() { return accountStatusBanColumn; }
-    public String accountStatusOmColumn() { return accountStatusOmColumn; }
-    public String accountStatusC360Column() { return accountStatusC360Column; }
-    public String accountStatusBrimColumn() { return accountStatusBrimColumn; }
-
-    /** ServiceNow instance root, e.g. {@code https://brightspeedtsmnonprod1.service-now.com}. */
-    public String serviceNowBaseUrl() { return serviceNowBaseUrl; }
-    /** Scripted REST path with a {@code {ban}} placeholder for the account number. */
-    public String serviceNowSyncPath() { return serviceNowSyncPath; }
-    public String serviceNowUsername() { return serviceNowUsername; }
-    public String serviceNowPassword() { return serviceNowPassword; }
-    public int serviceNowTimeoutMs() { return serviceNowTimeoutMs; }
-    /** When true, the OM/C360 mismatch is re-read from BigQuery before the flow is triggered. */
-    public boolean serviceNowVerifyBeforeSync() { return serviceNowVerifyBeforeSync; }
-
-    /** True only when the sync can actually be attempted: enabled, with an instance and credentials. */
-    public boolean serviceNowConfigured() {
-        return serviceNowEnabled
-                && !serviceNowBaseUrl.isBlank()
-                && !serviceNowUsername.isBlank()
-                && !serviceNowPassword.isBlank();
-    }
-
-    /** The full sync URL for one account. Never logged with credentials attached. */
-    public String serviceNowSyncUrl(String ban) {
-        return serviceNowBaseUrl + serviceNowSyncPath.replace("{ban}", ban);
-    }
+    /** Issue 1: the column whose value is compared against {@link #statusMatchValue()}. */
+    public String statusColumn() { return statusColumn; }
+    /** The one value of {@link #statusColumn()} that means "the product matched" — anything else is an issue. */
+    public String statusMatchValue() { return statusMatchValue; }
+    /** Issue 2: OM's feature state, compared case-insensitively against {@link #brimFcStateColumn()}. */
+    public String fcStatusColumn() { return fcStatusColumn; }
+    /** Issue 2: BRIM's feature state. */
+    public String brimFcStateColumn() { return brimFcStateColumn; }
+    /** Issue 3: OM's feature code, compared case-insensitively against {@link #brimFeatureCodeColumn()}. */
+    public String omFeatureCodeColumn() { return omFeatureCodeColumn; }
+    /** Issue 3: BRIM's feature code. */
+    public String brimFeatureCodeColumn() { return brimFeatureCodeColumn; }
 
     public int maxBans() { return maxBans; }
     public int maxRows() { return maxRows; }
@@ -436,11 +339,6 @@ public final class AppConfig {
         return "`" + projectId + "." + dataset + "." + table + "`";
     }
 
-    /** Fully-qualified, back-tick quoted account-status table reference for use inside SQL. */
-    public String qualifiedAccountStatusTable() {
-        return "`" + projectId + "." + dataset + "." + accountStatusTable + "`";
-    }
-
     /** One-line summary written to the log at boot. Never includes credentials. */
     public String describe() {
         return """
@@ -449,9 +347,9 @@ public final class AppConfig {
                 location      : %s
                 credentials   : %s
                 ban column    : %s (%s, match=%s)
-                verdict column: %s (healthy='%s', format=%s, nullIsHealthy=%s)
-                status table  : %s (%s vs %s vs %s)
-                servicenow    : %s
+                product issue : %s == '%s'
+                fc state issue: %s vs %s
+                feature issue : %s vs %s
                 limits        : maxBans=%d maxRows=%d timeout=%ds
                 static dir    : %s"""
                 .formatted(serverHost, serverPort,
@@ -459,14 +357,9 @@ public final class AppConfig {
                         location,
                         credentialsPath.isBlank() ? "<none configured>" : credentialsPath,
                         banColumn, banColumnType, banMatchMode,
-                        verdictColumn, healthyVerdict, verdictFormat, nullVerdictIsHealthy,
-                        accountStatusTable.isBlank() ? "<disabled>" : accountStatusTable,
-                        accountStatusOmColumn, accountStatusC360Column, accountStatusBrimColumn,
-                        // The password is never rendered; the username is, because "wrong account"
-                        // is the most common cause of a 401 from the instance.
-                        serviceNowConfigured()
-                                ? serviceNowSyncUrl("{ban}") + " as " + serviceNowUsername
-                                : "<disabled>",
+                        statusColumn, statusMatchValue,
+                        fcStatusColumn, brimFcStateColumn,
+                        omFeatureCodeColumn, brimFeatureCodeColumn,
                         maxBans, maxRows, queryTimeoutMs / 1000,
                         staticDir);
     }

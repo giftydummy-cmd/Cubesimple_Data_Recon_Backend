@@ -20,7 +20,8 @@ import org.springframework.web.bind.annotation.RestController;
  * {@code POST /check-bans} — the one endpoint the UI needs.
  *
  * <p>Request: {@code {"bans":["BAN001","BAN002"]}}<br>
- * Response: {@link CheckBansResponse}, whose {@code data} array holds discrepancies only.
+ * Response: {@link CheckBansResponse}, whose {@code issues} array holds one section per
+ * discrepancy type and carries offending rows only.
  *
  * <p>The body is taken as raw bytes and parsed through {@link JsonUtil} so an empty or malformed
  * body produces the exact same 400 messages as before the Spring Boot migration.
@@ -38,8 +39,11 @@ public class BanCheckController {
 
     @Operation(
             summary = "Check BANs for reconciliation discrepancies",
-            description = "Returns only the rows whose Verdict is NOT the healthy value; fully "
-                    + "reconciled accounts are counted in totalHealthy and never returned.",
+            description = "Applies three rules to every row — product ID mismatch, feature code "
+                    + "state mismatch and feature code mismatch — and returns only the rows that "
+                    + "raised at least one, grouped by issue. A row can raise more than one issue "
+                    + "and is then listed under each. Rows passing all three are counted in "
+                    + "cleanRows and never returned.",
             requestBody = @io.swagger.v3.oas.annotations.parameters.RequestBody(
                     required = true,
                     content = @Content(
