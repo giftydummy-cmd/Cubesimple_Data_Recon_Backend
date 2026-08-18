@@ -1,0 +1,45 @@
+[project]
+name = "data-recon-backend"
+version = "1.0.0"
+description = "Python 3 BigQuery reconciliation API (FastAPI)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "google-cloud-bigquery>=3.25",
+    "google-auth>=2.30",
+    "pydantic>=2.7",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27"]
+
+[project.scripts]
+data-recon-backend = "run:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = [
+    "app",
+    "app.config",
+    "app.controller",
+    "app.dto",
+    "app.exception",
+    "app.integration",
+    "app.model",
+    "app.repository",
+    "app.service",
+    "app.tools",
+    "app.util",
+]
+
+[tool.setuptools.package-data]
+app = ["resources/*.properties"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

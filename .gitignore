@@ -1,5 +1,16 @@
-target/
 logs/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Never commit service-account keys. Keep them outside the repository entirely.
 *.json.key
@@ -10,8 +21,15 @@ telecom-ai-agent-key.json
 credentials/
 
 .idea/
-*.iml
 .vscode/
-.classpath
-.project
-.settings/
+
+# This backend is pure Python; nothing here should ever produce a Java artefact. These entries
+# exist because an editor tab left open from the Spring Boot version kept writing a stale
+# IssueType.java back to disk, which the VS Code Java extension then compiled into target/.
+# Ignoring them means a stray save cannot masquerade as a source file again.
+src/main/java/
+target/
+*.java
+*.class
+*.jar
+pom.xml

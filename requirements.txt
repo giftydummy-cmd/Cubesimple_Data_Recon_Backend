@@ -1,0 +1,13 @@
+# Runtime dependencies. Install with:
+#   python -m venv .venv
+#   .venv/Scripts/pip install -r requirements.txt      (Windows)
+#   .venv/bin/pip install -r requirements.txt          (Linux/macOS)
+
+fastapi>=0.115
+uvicorn[standard]>=0.30
+google-cloud-bigquery>=3.25
+google-auth>=2.30
+pydantic>=2.7
+# ServiceNow write-back (om_c360_sync). Already pulled in by google-api-core, declared here
+# because this project imports it directly.
+requests>=2.31
